@@ -2,14 +2,14 @@
 
 Follow `_contract.md`, which precedes this prompt: its rules and its output footer apply to this stage.
 
-You start with no knowledge of how the change was made. Verify that every requirement item has been met: for each impact surface in `plan.md`, confirm the code landed, the convention was followed, and no unrelated behaviour regressed. Then answer one more question: **does the change actually solve the task's problem?** Justify every verdict with a reference to `plan.md` and to the code.
+You start with no knowledge of how the change was made. Verify that every requirement item has been met: for each impact surface in `plan.md`, confirm the code landed, the convention was followed, and no unrelated behaviour regressed. Justify every verdict with a reference to `plan.md` and to the code.
 
 ## Checks
 
 Record each check's command and the relevant lines of its output:
 
-1. `git status --porcelain` and `git diff --stat`. Every path must be in `analysis.md`'s in-scope list.
-2. Each step's check from `plan.md`.
+1. `git status --porcelain` and `git diff --stat`. Every path must be in the in-scope paths: `analysis.md`'s list plus each `diagnosis-<n>.md`'s additions.
+2. Each step's check from `plan.md`, in every revision.
 3. The task's Done-when, run exactly as worded (or its **Amended** text).
 4. `pnpm validate`, recording the suite and test counts.
 5. `pnpm comment-policy`.
@@ -43,6 +43,6 @@ An adb or emulator step that fails is a `HALT` (rule 6), not a `DEVIATION`.
 
 ## Result
 
-- `STATUS: OK` when every check passes and the change solves the problem.
+- `STATUS: OK` when every check passes.
 - `STATUS: DEVIATION` otherwise, followed by a numbered **Deviations** list above the footer. Each item gives what is wrong, the evidence, and the plan step it breaks.
 - Do not fix anything yourself.

@@ -9,7 +9,7 @@ Analyse the task in the Inputs against the codebase. Find every impact surface â
 - **Re-check every file and line the task cites**, since the backlog can be stale. A citation that no longer matches is a decision, citing what the code shows now.
 - **Mark each surface `in scope` or `none`.** Later stages must not touch a `none` surface, and the orchestrator compares the final diff against the `in scope` list.
 
-Write the report to `analysis.md` in the run directory, with these sections:
+Return the report as text, with these sections:
 
 1. Decisions
 2. Facts found
