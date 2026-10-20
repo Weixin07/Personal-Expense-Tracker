@@ -383,9 +383,8 @@ biometric, SAF export, and the offline queue. Also confirm icons and themed UI r
     Logcat still shows `SQLiteCantOpenDatabaseException … (code 14 SQLITE_CANTOPEN)`, matching
     the detail on screen. An open that never answers fails after 15 seconds, and a **Try again**
     after that waits on the same open instead of starting another; the **Stuck open** check below
-    causes both on the debug build. With Watchman installed (README), a running Metro picks up a
-    `pnpm install` that changes the sqlite patch; without it, restart Metro with `--reset-cache`
-    once, or it serves the unpatched library.
+    causes both on the debug build. After a `pnpm install` that changes the sqlite patch, start
+    Metro with `--reset-cache` once, or it serves the unpatched library.
 
     **Stuck open (debug build, lock on).** jdb (JDK 17) pauses the library's open thread, so the
     open stays unanswered while the app keeps running. Set the debugger wait before each launch
