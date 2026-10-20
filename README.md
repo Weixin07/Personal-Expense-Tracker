@@ -382,7 +382,16 @@ GOOGLE_WEB_CLIENT_ID=your-web-client-id.apps.googleusercontent.com
 
 ⚠️ **IMPORTANT**: Never commit `.env` to version control. It's already in `.gitignore`.
 
-### 4. Start Metro Bundler
+### 4. Install Watchman
+
+Metro watches the project with Watchman when it is installed. Without it, Metro falls back to its own watcher, which can fail to resolve a package for minutes after a `pnpm install` reinstalls it.
+
+1. Install it with `winget install facebook.watchman`, which also adds it to your user `PATH`. The last Windows build Meta published is 2025.02.24.00; later releases on [github.com/facebook/watchman/releases](https://github.com/facebook/watchman/releases) have no Windows download. Its `watchman-v2025.02.24.00-windows.zip` works too, with its `bin` folder added to your user `PATH` by hand.
+2. In a new terminal, check it with `watchman version`. A terminal inside VS Code sees the new `PATH` only after VS Code itself is restarted.
+
+Restart Metro after installing it: a running Metro keeps the watcher it started with.
+
+### 5. Start Metro Bundler
 
 ```bash
 pnpm start
@@ -390,7 +399,17 @@ pnpm start
 
 Keep this terminal open. Metro will rebuild JavaScript bundles when files change.
 
-### 5. Run the App on Android
+#### Dev services (Windows)
+
+Instead of a terminal, the emulator and Metro can run as two scheduled tasks: `PET-Emulator` (`emulator -avd Medium_Phone_API_36.1`) and `PET-Metro` (`pnpm start --reset-cache`, in its own console window). They have no trigger, so they run only when started. Register them once from your own terminal, and again with `-Avd <name>` after you change the AVD:
+
+```bash
+node scripts/dev-services.mjs register
+```
+
+`node scripts/dev-services.mjs ensure` starts whichever is down, and `node scripts/dev-services.mjs heal-metro` restarts Metro only when it isn't serving a bundle, or when it started before the last change to `metro.config.js` or `babel.config.js`. Claude Code may run those two, but never `register`: it stops an idle session's background shells under low memory, so neither process may be its child, and Task Scheduler owns the tasks' processes. A `/fix-task` run starts them only when it needs the emulator or 8081, and leaves them running. To remove them, run `schtasks /delete /tn PET-Emulator /f` and `schtasks /delete /tn PET-Metro /f`.
+
+### 6. Run the App on Android
 
 In a **new terminal**:
 
@@ -520,22 +539,24 @@ See [DEPLOY.md - Troubleshooting PKCE Issues](./DEPLOY.md#troubleshooting-pkce-i
 
 ### Available Scripts
 
-| Command                      | Description                                                                    |
-| ---------------------------- | ------------------------------------------------------------------------------ |
-| `pnpm start`                 | Start Metro bundler (keep running during development)                          |
-| `pnpm android`               | Build and run Android app in debug mode                                        |
-| `pnpm test`                  | Run Jest test suites                                                           |
-| `pnpm test:watch`            | Run tests in watch mode (re-run on file changes)                               |
-| `pnpm test:coverage`         | Generate test coverage report                                                  |
-| `pnpm test:native`           | Run the Android JVM unit tests (needs the Android SDK; not part of `validate`) |
-| `pnpm lint`                  | Run ESLint to check code quality                                               |
-| `pnpm lint:fix`              | Auto-fix ESLint issues where possible                                          |
-| `pnpm typecheck`             | Run TypeScript compiler in check mode (no emit)                                |
-| `pnpm format`                | Format code with Prettier                                                      |
-| `pnpm format:check`          | Check formatting with Prettier, including untracked files (part of `validate`) |
-| `pnpm validate`              | Run lint, format check, typecheck, and tests (CI-style validation)             |
-| `pnpm build:android:release` | Build release APK (see [DEPLOY.md](./DEPLOY.md))                               |
-| `pnpm build:android:bundle`  | Build release App Bundle (.aab) for Play Store (see [DEPLOY.md](./DEPLOY.md))  |
+| Command                                  | Description                                                                              |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `pnpm start`                             | Start Metro bundler (keep running during development)                                    |
+| `pnpm android`                           | Build and run Android app in debug mode                                                  |
+| `node scripts/dev-services.mjs register` | Define the `PET-Emulator` and `PET-Metro` scheduled tasks (once, from your own terminal) |
+| `node scripts/dev-services.mjs ensure`   | Start the emulator and Metro tasks if they are down                                      |
+| `pnpm test`                              | Run Jest test suites                                                                     |
+| `pnpm test:watch`                        | Run tests in watch mode (re-run on file changes)                                         |
+| `pnpm test:coverage`                     | Generate test coverage report                                                            |
+| `pnpm test:native`                       | Run the Android JVM unit tests (needs the Android SDK; not part of `validate`)           |
+| `pnpm lint`                              | Run ESLint to check code quality                                                         |
+| `pnpm lint:fix`                          | Auto-fix ESLint issues where possible                                                    |
+| `pnpm typecheck`                         | Run TypeScript compiler in check mode (no emit)                                          |
+| `pnpm format`                            | Format code with Prettier                                                                |
+| `pnpm format:check`                      | Check formatting with Prettier, including untracked files (part of `validate`)           |
+| `pnpm validate`                          | Run lint, format check, typecheck, and tests (CI-style validation)                       |
+| `pnpm build:android:release`             | Build release APK (see [DEPLOY.md](./DEPLOY.md))                                         |
+| `pnpm build:android:bundle`              | Build release App Bundle (.aab) for Play Store (see [DEPLOY.md](./DEPLOY.md))            |
 
 ### Git Workflow
 
@@ -1209,7 +1230,7 @@ returned expression, which is where the rule reports.
 # Clear Metro cache
 pnpm start --reset-cache
 
-# Clear watchman cache
+# Clear watchman cache (if Metro still serves an old file)
 watchman watch-del-all
 
 # Reinstall dependencies

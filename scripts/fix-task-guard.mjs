@@ -24,7 +24,7 @@ const OPTIONS_WITH_VALUE = new Set([
   '--namespace',
 ]);
 
-const words = segment =>
+export const words = segment =>
   (segment.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).map(word =>
     word.replace(/^(["'])(.*)\1$/, '$2'),
   );
