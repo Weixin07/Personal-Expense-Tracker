@@ -20,15 +20,22 @@
       "Bash(npx prettier --check *)",
       "Bash(node scripts/comment-policy.mjs)",
       "Bash(node scripts/comment-policy-check.mjs)",
+      "Bash(node scripts/task-next.mjs *)",
+      "Bash(node scripts/dev-services.mjs *)",
       "PowerShell(npx jest *)",
       "PowerShell(npx tsc --noEmit *)",
       "PowerShell(npx eslint *)",
       "PowerShell(npx prettier --check *)",
       "PowerShell(node scripts/comment-policy.mjs)",
+      "PowerShell(node scripts/task-next.mjs *)",
+      "PowerShell(node scripts/dev-services.mjs *)",
       "PowerShell(Select-Object *)",
       "PowerShell(Select-String *)",
       "PowerShell(Measure-Object *)"
     ]
+  },
+  "worktree": {
+    "bgIsolation": "none"
   },
   "hooks": {
     "PostToolUse": [
@@ -40,6 +47,17 @@
             "command": "node \"$CLAUDE_PROJECT_DIR/scripts/comment-policy.mjs\" --hook",
             "statusMessage": "Checking comment policy",
             "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/scripts/notify.mjs\"",
+            "timeout": 10
           }
         ]
       }
