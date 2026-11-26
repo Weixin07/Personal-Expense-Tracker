@@ -54,3 +54,7 @@ Removal is not the default. Deleting a real explanation costs more than leaving 
 - **PRESERVE** — a contract doc on an exported item, a test fake, a test helper, or a non-obvious invariant is ALLOW 1/3 and survives a sweep. Do not delete it for brevity, and do not delete it merely because a descriptive name already carries part of the meaning.
 - Delete only what matches a DENY anti-type outright. Where a comment is borderline, rewrite it rather than remove it.
 - When sweeping, list every comment deleted alongside the DENY category it matched, so an over-correction is visible on review.
+
+# Large Working Docs
+
+Files under `doc-temp/` can run past 100 KB. Never Read one whole: Grep for the section you need, or Read it with `offset`/`limit`.
