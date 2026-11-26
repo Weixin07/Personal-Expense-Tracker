@@ -14,7 +14,7 @@ const REFUSED_EDIT =
 const DECISIONS =
   '**Decisions.** When you would ask the owner with the multi question tool, take the option marked Recommended yourself, unless no option is clearly Recommended or the question is about scope or process. Scope or process means: widening or narrowing the Deliverable; waiving or changing the Done when; skipping a check the Done when requires; splitting or combining commits; optional extras; changelog entries; where to record a finding; an item the backlog entry leaves open (**Open:**); anything about the workflow itself. Record each decision in your report\'s `## Decisions taken` table (question | kind | choice | why). A decision you take has the kind `routine`; before writing it, check it isn\'t one of the classes above. A question you ask has its class as the kind and `yours: <answer>` as the choice. Ask the owner only for the rest. This overrides "Use the multi question tool for any clarifications" in the instructions below.';
 const SIDE_ISSUES =
-  '**Side issues.** A side issue is any defect or risk you notice outside this task\'s Deliverable, in the repo or in the dev tools it runs on (Metro, Gradle, the emulator, git and its hooks, pnpm, Claude Code). Record each one when you notice it: `node scripts/task-next.mjs $ARGUMENTS --record side-issue "<the problem, on one line>" --evidence "<a file and line, a command and its output line, or a reproduction>"`. Don\'t fix a side issue in this run, and don\'t leave one out because it falls outside the Done when or looks minor: whether to file it is the owner\'s call. If a side issue an earlier phase recorded turns out to be inside the Deliverable, it is part of the task, not a side issue: a Check fixes it, then runs `node scripts/task-next.mjs $ARGUMENTS --answer <id> fixed "<what changed>"`. Record each change you made that `git status` can\'t show: `node scripts/task-next.mjs $ARGUMENTS --record outside-git "<the change>" --undo "<how to undo it>"`. That covers local git config, files under ignored paths, installs, tool settings, Claude Code memory files (`~/.claude/projects/*/memory/`), and files, settings or app data on the emulator. Leave out `doc-temp/` and build outputs the project\'s own commands regenerate (`android/**/build/`, `android/.gradle/`, `android/.kotlin/`, `android/app/.cxx/`, `coverage/`, Metro\'s cache). In your report, `## Side issues` and `## Outside git` each hold one line and nothing else: `Recorded` when you recorded at least one item of that kind in this session, `None` when you recorded none. `task-next.mjs` stops the phase when a section holds anything else, or says `Recorded` with nothing recorded. `node scripts/task-next.mjs $ARGUMENTS --findings` lists what is recorded.';
+  '**Side issues.** A side issue is any defect or risk you notice outside this task\'s Deliverable, in the repo or in the dev tools it runs on (Metro, Gradle, the emulator, git and its hooks, pnpm, Claude Code). Record each one when you notice it: `node scripts/task-next.mjs $ARGUMENTS --record side-issue "<the problem, on one line>" --evidence "<a file and line, a command and its output line, or a reproduction>"`. Mention a side issue in your report only after recording it, with its id (`S<n>`): a later session reads all of your report and records anything you left unrecorded. Don\'t fix a side issue in this run, and don\'t leave one out because it falls outside the Done when or looks minor: whether to file it is the owner\'s call. If a side issue an earlier phase recorded turns out to be inside the Deliverable, it is part of the task, not a side issue: a Check fixes it, then runs `node scripts/task-next.mjs $ARGUMENTS --answer <id> fixed "<what changed>"`. Record each change you made that `git status` can\'t show: `node scripts/task-next.mjs $ARGUMENTS --record outside-git "<the change>" --undo "<how to undo it>"`. That covers local git config, files under ignored paths, installs, tool settings, Claude Code memory files (`~/.claude/projects/*/memory/`), and files, settings or app data on the emulator. Leave out `doc-temp/` and build outputs the project\'s own commands regenerate (`android/**/build/`, `android/.gradle/`, `android/.kotlin/`, `android/app/.cxx/`, `coverage/`, Metro\'s cache). In your report, `## Side issues` and `## Outside git` each hold one line and nothing else: `Recorded` when you recorded at least one item of that kind in this session, `None` when you recorded none. `task-next.mjs` stops the phase when a section holds anything else, or says `Recorded` with nothing recorded. `node scripts/task-next.mjs $ARGUMENTS --findings` lists what is recorded.';
 const DEVICE_EXTRA =
   "During the emulator test, record anything odd you see around the change as a side issue: a crash, an error or warning from the app in logcat, a layout or text problem, or behaviour that differs from the README or the entry. Before finishing, delete the files you pushed to the emulator and undo settings you changed; never clear or wipe the app's data or the AVD. Record app data the test created, and anything you couldn't undo, with `--record outside-git`.";
 const FINISH_CONTINUES: Record<string, string> = {
@@ -27,7 +27,7 @@ const FINISH_CONTINUES: Record<string, string> = {
   'task-look':
     'If it stops the task naming a section of `look.md`, fix that section and run `--done look` again.',
   'task-close':
-    'If it stops the task naming a section of `close.md`, fix that section and run `--done close` again.',
+    'If it stops the task naming `close.md`, fix what it names (paste `--findings` again when it names `## Side issues found`, and audit any report it names as unread) and run `--done close` again.',
 };
 const PHASE_SKILLS = ['task-build', 'task-diagnose', 'task-check', 'task-look'];
 const DEVICE_SKILLS = PHASE_SKILLS;
@@ -256,12 +256,37 @@ describe('task skills', () => {
     ]);
   });
 
-  it("task-check audits the earlier report's prose for dismissed side issues", () => {
+  it('task-check reads the earlier reports whole, records what they left unrecorded, and audits each', () => {
     expectInOrder(skill('task-check'), [
       '## 4. Decide before fixing',
-      'Also read the prose of `build.md` and the analysis or diagnosis report (Check #1)',
-      "Record each one `--findings` doesn't list as a side issue, citing where it was dismissed as its evidence.",
+      'Also read all of `build.md`, the analysis or diagnosis report and the plan (Check #1), or the previous `check-<n>.md` (a later Check)',
+      'whether it dismissed it ("not a gap", "recorded here only", "left alone", "out of scope") or only noted it.',
+      "Record each one `--findings` doesn't list as a side issue, citing the file and line as its evidence.",
+      'Then run `node scripts/task-next.mjs $ARGUMENTS --audited <file>` for each file you read.',
+      '`--done check` refuses until each is audited as it now stands',
       DISCUSS,
+    ]);
+  });
+
+  it("task-check confirms or reopens an earlier Check's fix", () => {
+    expectInOrder(skill('task-check'), [
+      '## 2. Verify',
+      'For each record `--findings` shows answered `fixed` by an earlier Check, check that fix yourself.',
+      'run `node scripts/task-next.mjs $ARGUMENTS --answer <id> confirmed "<how you verified it>"`',
+      'run `node scripts/task-next.mjs $ARGUMENTS --answer <id> reopened "<what is still wrong>"` and fix it as an open in-task defect',
+      '`--done check` stops a PASSED Check while any fix is unconfirmed.',
+      '## 3. Does it solve the problem?',
+    ]);
+  });
+
+  it.each([
+    ['task-build', 'requirement-analysis-report.md', 'requirement-imp-plan.md'],
+    ['task-diagnose', 'diagnosis-report.md', 'diagnosis-imp-plan.md'],
+  ])('%s names the files --done build needs', (name, analysis, plan) => {
+    expectInOrder(skill(name), [
+      '## 6. Finish',
+      `\`--done build\` also needs \`${analysis}\` and \`${plan}\` under those names, and no file in the folder that the workflow doesn't read.`,
+      `task-next.mjs $ARGUMENTS --done build`,
     ]);
   });
 
@@ -295,7 +320,7 @@ describe('task skills', () => {
       /Don't read the plan, the analysis or diagnosis report/,
     );
     expect(text).toContain(
-      "Edit nothing in the repo; your one file is `doc-temp/tasks/$ARGUMENTS/look.md`, and you add to the run's records only with `--record`.",
+      "Edit nothing, in the repo or outside it; your one file is `doc-temp/tasks/$ARGUMENTS/look.md`, and you add to the run's records only with `--record`.",
     );
     expectInOrder(text, [
       '## 2. Look outside the plan',
@@ -318,15 +343,16 @@ describe('task skills', () => {
     expectInOrder(text, [
       '## 1. Side issues found',
       'Run `node scripts/task-next.mjs $ARGUMENTS --findings`. It lists every side issue, in-task defect and change outside git recorded in this run, with its id and any answer.',
-      'draft an entry under `## Drafted backlog entries`, after a line `Draft for <id>:`',
+      'draft one entry under `## Drafted backlog entries`, and none for anything else, after a line `Draft for <id>:`',
       'Use no fenced code blocks in the drafts.',
       'Then run `--findings` again and paste its whole output under `## Side issues found` in `close.md`.',
+      'Paste it after your last record or answer in this step: `--done close` refuses a `## Side issues found` that differs from what `--findings` prints then.',
       'Write `Recorded` under `## Outside git` in `close.md` when you recorded a change outside git in this session, and `None` otherwise.',
       '## 2. Decisions taken for you',
     ]);
     expectInOrder(text, [
       'with these sections in this order: `## Side issues found`, `## Drafted backlog entries`, `## Outside git`, `## Decisions taken for you`, `## Sweep`, `## Commit check`',
-      '`## Commit message` (one fenced block)',
+      '`## Commit message` (one fenced block), and no other headings',
     ]);
   });
 
@@ -357,11 +383,12 @@ describe('task skills', () => {
     ]);
   });
 
-  it('task-close audits the prose of the reports no later phase reads', () => {
+  it('task-close reads the reports no later phase reads, whole, and audits each', () => {
     expectInOrder(skill('task-close'), [
       '## 1. Side issues found',
-      'Read the prose of `look.md`, of each `look-<k>.md` and of the highest-numbered `check-<n>.md`, the reports no later phase reads, for any problem outside the task it noticed and then dismissed',
-      "Record each one the list doesn't hold as a side issue, citing where it was dismissed as its evidence.",
+      'Read all of `look.md`, of each `look-<k>.md` and of the highest-numbered `check-<n>.md`, the reports no later phase reads, for any problem outside the task it mentions',
+      "Record each one the list doesn't hold as a side issue, citing the file and line as its evidence, then run `node scripts/task-next.mjs $ARGUMENTS --audited <file>` for each.",
+      'If `--done close` names another report as unread, read and audit it the same way.',
       'For each unanswered side issue, search the `### ` entries',
     ]);
   });
@@ -456,7 +483,7 @@ describe('task skills', () => {
     expectInOrder(skill('task-check'), [
       '## 4. Decide before fixing',
       "If `doc-temp/tasks/$ARGUMENTS/state.json` lists a look's session after the previous Check's, skip this paragraph: the look audited that Check's routine rows, and Close audits the look's and those of every Check after it.",
-      'Also read the prose of `build.md`',
+      'Also read all of `build.md`',
     ]);
   });
 
@@ -486,7 +513,7 @@ describe('task skills', () => {
       'INSTRUCTION: Run a fresh sweep',
       '## 4. Commit check',
       'task-next.mjs $ARGUMENTS --commit-check',
-      "On exit 1 or 2, don't draft a message",
+      "On exit 1 or 2, don't draft a message: put its output under `## Commit check` in `doc-temp/tasks/$ARGUMENTS/close.md`",
       'Review the past 20 git messages',
       '## 6. Finish',
     ]);
@@ -582,11 +609,17 @@ describe('task skills', () => {
       "After you commit: removes the task's sessions, those named for it included (naming any it couldn't), frees the edit lock, archives the task folder to `doc-temp/tasks/_archive/<ID>-<date>/`, stops the devices the scheduled tasks started unless another task is in progress, and prints what the run changed outside git",
       'Refused while a side issue is unanswered after Close. With nothing to clean it exits 2 and stops nothing',
       "A side issue is any defect or risk a session notices outside the task, in the repo or the dev tools it runs on (Metro, Gradle, the emulator, git hooks, pnpm, Claude Code). Sessions record each one with `--record`, and each change git can't show, Claude Code memory files included, with `--record outside-git`.",
-      "- **A task stops for you** after 5 checks without a clean one, when the look reopens a Check after the fifth, when the look changed files, moved HEAD or changed git config, when a Check passes with an in-task defect still open, or when a phase reports `BLOCKED`. Its last line says how to continue: a phase stopped by its own report continues in that session once the report is fixed. `--from look` refuses while the tree differs from where the stopped look started, and keeps the earlier look's report as `look-<k>.md`; its records still count.",
+      "- **A task stops for you** after 5 checks without a clean one, when the look reopens a Check after the fifth, when a Check passes with an in-task defect still open, when a PASSED Check leaves a fix unconfirmed, when a report the phase must read isn't audited, when the look changed anything (files, HEAD, git config, `doc-temp/`, ignored paths or Claude Code memory), or when a phase reports `BLOCKED`. Its last line says how to continue: a phase stopped by its own report continues in that session once the report is fixed. `--from look` refuses while the tree differs from where the stopped look started, and keeps the earlier look's report as `look-<k>.md`; its records still count.",
       'The new Close sees the answers already given, since they are records.',
       "the look, which doesn't read the plan, follows `--needs-device` alone",
       "after the look reopens a Check, Close rereads the look's and those of every Check after it",
       'meets the same refusal at its first step, `--begin`.',
+      '| `node scripts/task-next.mjs FIX-30 --audited`       | How a later session records that it read a report:',
+      'A later session reads every report and records what it left unrecorded, and `--done` checks that it did (`--audited`).',
+      '`close.md` has a fixed shape: its `## Side issues found` must be what `--findings` prints, and a draft must name an unanswered record. A fix a Check makes counts only once the next Check confirms it.',
+      "A later Check answers a Check's `fixed` with `confirmed` or `reopened`; a PASSED Check can't hand off while a fix is unconfirmed.",
+      "If a commit since then isn't the run's, end the run with `--clean` instead",
+      "Only the workflow's own file names may be in `doc-temp/tasks/<ID>/`; any other file stops the phase.",
     ]) {
       expect(section).toContain(text);
     }

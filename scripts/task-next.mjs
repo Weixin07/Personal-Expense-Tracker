@@ -1,4 +1,4 @@
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { execFileSync, spawnSync } from 'child_process';
 import {
   appendFileSync,
@@ -26,9 +26,10 @@ import { fileURLToPath } from 'url';
  * is `RESULT: <word>`; any other ending, or a word not listed for that phase,
  * counts as BLOCKED. Each section appears once. A GATED section holds exactly
  * `None` or `Recorded`, and `Recorded` needs a record of its kind from the
- * report's phase and attempt. `--done` stops on any of these problems
- * (sectionProblems), whatever the result word. Skills under `.claude/skills/`
- * are named after these entries.
+ * report's phase and attempt. close.md (`exact`) holds these sections in this
+ * order and no other `#` or `##` heading. `--done` stops on any of these
+ * problems (sectionProblems, closeShapeProblems), whatever the result word.
+ * Skills under `.claude/skills/` are named after these entries.
  */
 export const PHASES = {
   build: {
@@ -51,10 +52,14 @@ export const PHASES = {
     results: ['OK', 'BLOCKED'],
     sections: [
       'Side issues found',
+      'Drafted backlog entries',
       'Outside git',
       'Decisions taken for you',
+      'Sweep',
+      'Commit check',
       'Commit message',
     ],
+    exact: true,
   },
 };
 
@@ -101,6 +106,35 @@ const MEMORY_DIR =
     ROOT.replace(/[^A-Za-z0-9]/g, '-'),
     'memory',
   );
+const CLAUDE_HOME = process.env.TASK_CLAUDE_HOME || join(homedir(), '.claude');
+const CLAUDE_HOME_FILES = ['settings.json', 'CLAUDE.md'];
+const DOC_TEMP = join(ROOT, 'doc-temp');
+
+/**
+ * The names a task folder may hold, letter case included: the script's own
+ * files, then the reports. Anything else is an unknown file: nothing reads
+ * it, so it stops the phase and is logged when the run ends.
+ */
+const SCRIPT_FILES = [
+  /^state\.json(\.tmp)?$/,
+  /^findings\.jsonl(\.lock)?$/,
+  /^backlog-at-start\.md$/,
+  /^commit-message\.txt$/,
+];
+const REPORT_FILES = [
+  /^(requirement-analysis-report|diagnosis-report|requirement-imp-plan|diagnosis-imp-plan|build|look|close)\.md$/,
+  /^(check|look)-\d+\.md$/,
+];
+const REQUIRED_AT_BUILD = {
+  requirements: [
+    ['requirement-analysis-report.md', 'analysis report'],
+    ['requirement-imp-plan.md', 'plan'],
+  ],
+  diagnose: [
+    ['diagnosis-report.md', 'analysis report'],
+    ['diagnosis-imp-plan.md', 'plan'],
+  ],
+};
 const FINISHED = ['cleaned', 'discarded'];
 const KIND_NOUN = {
   'side-issue': 'side issue',
@@ -326,13 +360,21 @@ const readAgents = () => {
     : (listed.agents ?? listed.sessions ?? []);
 };
 
-const listAgents = () => {
+const readListing = () => {
   try {
-    return readAgents();
-  } catch {
-    return null;
+    return { listed: readAgents(), error: null };
+  } catch (error) {
+    return {
+      listed: null,
+      error:
+        error instanceof Exit
+          ? error.message
+          : String(error.stderr || error.message).trim(),
+    };
   }
 };
+
+const listAgents = () => readListing().listed;
 
 const agents = () => listAgents() ?? [];
 
@@ -376,6 +418,7 @@ const folderWithoutState = id =>
 
 const newState = (id, build) => ({
   task: id,
+  run: randomUUID(),
   build,
   status: 'running',
   phase: 'build',
@@ -403,9 +446,12 @@ const finishedRun = (id, state) =>
 
 /**
  * The session of `state` running this command, matched on
- * CLAUDE_CODE_SESSION_ID, or null for the owner: the variable is unset or
- * matches no session. Sessions launched without a known session id are first
- * filled in from `claude agents`, and the state is saved. This attributes a
+ * CLAUDE_CODE_SESSION_ID, or null for the owner: the variable is unset, or
+ * the caller is an interactive session or one `claude agents` doesn't list.
+ * Sessions launched without a known session id are first filled in from the
+ * listing, and the state is saved. A background session that isn't one of
+ * the run's is refused (exit 1), and a listing that fails when it's needed is
+ * exit 2, so a command is never guessed to be the owner's. This attributes a
  * command to a phase; it doesn't authenticate the caller.
  */
 const callerSession = state => {
@@ -415,11 +461,17 @@ const callerSession = state => {
   }
   const match = () =>
     state.sessions.findLast(s => s.sessionId === caller) ?? null;
-  if (match() || !state.sessions.some(s => s.id && !s.sessionId)) {
+  if (match()) {
     return match();
   }
-  const listed = listAgents();
-  if (listed) {
+  const { listed, error } = readListing();
+  if (!listed) {
+    throw new Exit(
+      2,
+      `${state.task} · couldn't tell which session runs this: claude agents failed (${error}); run the same command again, or from a terminal outside Claude Code`,
+    );
+  }
+  if (state.sessions.some(s => s.id && !s.sessionId)) {
     for (const session of state.sessions) {
       if (session.id && !session.sessionId) {
         session.sessionId =
@@ -427,8 +479,18 @@ const callerSession = state => {
       }
     }
     saveState(state);
+    if (match()) {
+      return match();
+    }
   }
-  return match();
+  const agent = listed.find(a => a.sessionId === caller);
+  if (agent?.kind === 'background') {
+    throw new Exit(
+      1,
+      `${state.task} · this is a background session (${agent.name ?? agent.id}) that isn't one of this run's; nothing recorded`,
+    );
+  }
+  return null;
 };
 
 const stampOf = session =>
@@ -436,36 +498,72 @@ const stampOf = session =>
     ? { phase: session.phase, attempt: session.attempt, by: 'session' }
     : { phase: 'owner', attempt: null, by: 'owner' };
 
+const recordStamp = (session, state) =>
+  !session && state.status === 'stopped'
+    ? { phase: state.phase, attempt: state.attempt, by: 'owner' }
+    : stampOf(session);
+
+const who = line => (line.by === 'owner' ? 'owner' : label(line));
+
+const stampedFor = (record, stamp) =>
+  record.phase === stamp.phase && record.attempt === stamp.attempt;
+
 const findingsPath = id => join(taskDir(id), 'findings.jsonl');
 
+/**
+ * The lines of the run's findings.jsonl. When the state holds a run id, the
+ * file must exist and open with that run's `run` line; a missing file is an
+ * Exit 2 marked `missingRecords`, so ending a run can log it instead. Every
+ * line must parse as a JSON object, or it's exit 2 naming the line: a last
+ * line with no line end after it is named as cut off, with its repair.
+ */
 const readFindings = id => {
   const file = findingsPath(id);
+  const run = loadState(id)?.run;
   if (!existsSync(file)) {
+    if (run) {
+      const error = new Exit(
+        2,
+        `doc-temp/tasks/${id}/findings.jsonl is missing; this run's records are lost. Restore it, or end the run with node scripts/task-next.mjs ${id} --discard (or --clean once committed), which logs its reports as unreviewed`,
+      );
+      error.missingRecords = true;
+      throw error;
+    }
     return [];
   }
-  return readFileSync(file, 'utf8')
-    .split('\n')
-    .flatMap((line, i) => {
-      if (!line.trim()) {
-        return [];
-      }
-      let parsed;
-      try {
-        parsed = JSON.parse(line);
-      } catch (error) {
-        throw new Exit(
-          2,
-          `doc-temp/tasks/${id}/findings.jsonl line ${i + 1} is unreadable: ${error.message}`,
-        );
-      }
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Exit(
-          2,
-          `doc-temp/tasks/${id}/findings.jsonl line ${i + 1} is unreadable: not a JSON object`,
-        );
-      }
-      return [parsed];
-    });
+  const text = readFileSync(file, 'utf8');
+  const lines = text.split('\n');
+  const last = lines.findLastIndex(line => line.trim());
+  const parsed = lines.flatMap((line, i) => {
+    if (!line.trim()) {
+      return [];
+    }
+    let value;
+    try {
+      value = JSON.parse(line);
+    } catch (error) {
+      throw new Exit(
+        2,
+        i === last && !text.endsWith('\n')
+          ? `doc-temp/tasks/${id}/findings.jsonl line ${i + 1} is cut off, a write that was interrupted: delete that line and run the same command again (it held: ${line.slice(0, 120)})`
+          : `doc-temp/tasks/${id}/findings.jsonl line ${i + 1} is unreadable: ${error.message}`,
+      );
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new Exit(
+        2,
+        `doc-temp/tasks/${id}/findings.jsonl line ${i + 1} is unreadable: not a JSON object`,
+      );
+    }
+    return [value];
+  });
+  if (run && (parsed[0]?.type !== 'run' || parsed[0].run !== run)) {
+    throw new Exit(
+      2,
+      `doc-temp/tasks/${id}/findings.jsonl belongs to another run (${parsed[0]?.type === 'run' ? parsed[0].run : 'no run line'}); restore this run's file`,
+    );
+  }
+  return parsed;
 };
 
 const foldFindings = lines => {
@@ -479,13 +577,30 @@ const foldFindings = lines => {
     records: lines.filter(line => line.type === 'record'),
     answers,
     logged: lines.filter(line => line.type === 'logged'),
+    audits: lines.filter(line => line.type === 'audit'),
   };
 };
 
 const findingsOf = id => foldFindings(readFindings(id));
 
+const isOpen = (findings, record) => {
+  const value = findings.answers.get(record.id)?.value;
+  return !value || value === 'reopened';
+};
+
 const unansweredOf = (findings, kind) =>
-  findings.records.filter(r => r.kind === kind && !findings.answers.has(r.id));
+  findings.records.filter(r => r.kind === kind && isOpen(findings, r));
+
+/**
+ * Records whose last answer is a session's `fixed`: fixes no later Check has
+ * confirmed yet. A PASSED Check, Close and `--from close` stop while any is
+ * left. The owner's `fixed` is final, so it never counts here.
+ */
+const provisionalFixes = findings =>
+  findings.records.filter(record => {
+    const given = findings.answers.get(record.id);
+    return given?.value === 'fixed' && given.by === 'session';
+  });
 
 const sleep = ms =>
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -523,12 +638,54 @@ const appendFindings = (id, lines) =>
     lines.map(line => `${JSON.stringify(line)}\n`).join(''),
   );
 
+const writeRunLine = state =>
+  withFindingsLock(state.task, () =>
+    appendFindings(state.task, [
+      {
+        type: 'run',
+        run: state.run,
+        task: state.task,
+        at: new Date().toISOString(),
+      },
+    ]),
+  );
+
+const lastArchive = id => {
+  const pattern = new RegExp(`^${id}-\\d{4}-\\d{2}-\\d{2}(-\\d+)?$`);
+  const runs = (existsSync(ARCHIVE) ? readdirSync(ARCHIVE) : [])
+    .filter(
+      name =>
+        pattern.test(name) && existsSync(join(ARCHIVE, name, 'state.json')),
+    )
+    .map(name => ({
+      name,
+      at: statSync(join(ARCHIVE, name, 'state.json')).mtimeMs,
+    }))
+    .sort((a, b) => b.at - a.at);
+  if (!runs.length) {
+    return null;
+  }
+  let status = 'ended';
+  try {
+    status =
+      JSON.parse(
+        readFileSync(join(ARCHIVE, runs[0].name, 'state.json'), 'utf8'),
+      ).status ?? status;
+  } catch {
+    // An unreadable archived state still names the archive.
+  }
+  return { name: runs[0].name, status };
+};
+
 const liveState = id => {
   const state = loadState(id);
   if (!state) {
+    const ended = lastArchive(id);
     throw new Exit(
       1,
-      `${id} · no run: a Build runs node scripts/task-next.mjs ${id} --begin first`,
+      ended
+        ? `${id} · the run ended (${ended.status}, archived to doc-temp/tasks/_archive/${ended.name}/): file a later side issue in the backlog, or add it to doc-temp/tasks/side-issues-noted.md`
+        : `${id} · no run: a Build runs node scripts/task-next.mjs ${id} --begin first`,
     );
   }
   if (FINISHED.includes(state.status)) {
@@ -567,7 +724,7 @@ const recordCommand = (id, args) => {
     throw new Exit(2, `--record ${kind} needs ${wanted} "<…>"`);
   }
   const state = liveState(id);
-  const stamp = stampOf(callerSession(state));
+  const stamp = recordStamp(callerSession(state), state);
   const evidence = kind === 'outside-git' ? null : detail;
   const undo = kind === 'outside-git' ? detail : null;
   const result = withFindingsLock(id, () => {
@@ -600,7 +757,7 @@ const recordCommand = (id, args) => {
   say(
     result.repeat
       ? `${id} · already recorded as ${result.recordId}`
-      : `${id} · recorded ${result.recordId} (${KIND_NOUN[kind]}, ${label(stamp)})`,
+      : `${id} · recorded ${result.recordId} (${KIND_NOUN[kind]}, ${who(stamp)})`,
   );
 };
 
@@ -612,12 +769,18 @@ const ANSWERS = {
   noted: { kinds: ['side-issue'], by: 'close', arg: null },
   same: { kinds: ['side-issue', 'defect'], by: 'close', arg: 'record' },
   fixed: { kinds: ['side-issue', 'defect'], by: 'check', arg: 'note' },
+  confirmed: {
+    kinds: ['side-issue', 'defect'],
+    by: 'later-check',
+    arg: 'note',
+  },
+  reopened: { kinds: ['side-issue', 'defect'], by: 'later-check', arg: 'note' },
   'not-a-defect': { kinds: ['defect'], by: 'check', arg: 'note' },
 };
 
-const backlogHeadings = () => {
+const backlogHeadings = (file = BACKLOG) => {
   const headings = new Map();
-  const text = existsSync(BACKLOG) ? readFileSync(BACKLOG, 'utf8') : '';
+  const text = existsSync(file) ? readFileSync(file, 'utf8') : '';
   for (const line of text.split(/\r?\n/)) {
     const id = /^### (FIX-\d+) /.exec(line)?.[1];
     if (id && !headings.has(id)) {
@@ -677,10 +840,11 @@ const appendNoted = cells => {
  * side issue is answered covered, closed, filed or cites FIX-<n>, noted, or
  * same <id>, by Close or the owner; fixed, by the running Check once it has
  * changed a file, or the owner. A defect is answered same, fixed, or
- * not-a-defect (from a Check, with a `yours: ` note). Outside-git records
- * take no answer. Each answer is checked against the record, the caller and
- * the backlog before it is appended; the last answer to a record wins. noted
- * also appends the noted-log row, once per record.
+ * not-a-defect (from a Check, with a `yours: ` note). A session's fixed is
+ * provisional until a later Check, or the owner, answers confirmed or
+ * reopened. Outside-git records take no answer. Each answer is checked
+ * against the record, the caller and the backlog before it is appended; the
+ * last answer to a record wins. noted also appends the noted-log row, once.
  */
 const answerCommand = (id, args) => {
   const [recordId, value, arg, ...rest] = args;
@@ -749,10 +913,49 @@ const answerCommand = (id, args) => {
         );
       }
     }
+    if (rule.by === 'later-check') {
+      if (
+        session &&
+        (session.phase !== 'check' ||
+          state.phase !== 'check' ||
+          !['running', 'stopped'].includes(state.status) ||
+          session !== current(state))
+      ) {
+        throw refuse(`only a later Check or you can answer ${value}`);
+      }
+      const given = findings.answers.get(recordId);
+      if (given?.value !== 'fixed') {
+        throw refuse(`${recordId} isn't answered fixed`);
+      }
+      if (
+        session &&
+        given.phase === 'check' &&
+        given.attempt === session.attempt
+      ) {
+        throw refuse(
+          `${recordId} was fixed by this Check: the next Check confirms it`,
+        );
+      }
+    }
     if (rule.arg === 'fix') {
       const mismatch = entryMismatch(value, fix, recordId, backlogHeadings());
       if (mismatch) {
         throw refuse(mismatch);
+      }
+      if (fix === id && value !== 'filed') {
+        throw refuse(
+          `${fix} is this run's own entry: a Check fixes a side issue inside its Deliverable (answer fixed); otherwise it isn't covered`,
+        );
+      }
+      const atStart = join(taskDir(id), 'backlog-at-start.md');
+      if (
+        value === 'filed' &&
+        existsSync(atStart) &&
+        backlogHeadings(atStart).has(fix)
+      ) {
+        throw refuse(
+          `${fix} was in the backlog when the run began (backlog-at-start.md): answer covered ${fix} if it covers ${recordId}, or file a new entry`,
+        );
       }
     }
     if (value === 'same') {
@@ -764,6 +967,11 @@ const answerCommand = (id, args) => {
       if (third?.value === 'same') {
         throw refuse(
           `${other.id} is answered same ${third.fix}: answer same ${third.fix}`,
+        );
+      }
+      if (['fixed', 'confirmed'].includes(third?.value)) {
+        throw refuse(
+          `${other.id} is answered ${third.value}: a problem fixed in this run isn't a side issue to record`,
         );
       }
     }
@@ -788,7 +996,7 @@ const answerCommand = (id, args) => {
       appendNoted([
         localDate(),
         id,
-        label(record),
+        who(record),
         'noted',
         `${record.text} (${record.id})`,
         record.evidence,
@@ -815,13 +1023,14 @@ const answerCommand = (id, args) => {
 /**
  * `--findings`: prints the run's records and their answers, a summary line
  * then one Markdown table per kind that has records, without the time prefix
- * so Close can paste it into close.md. It reads only findings.jsonl.
+ * so Close can paste it into close.md. It reads only findings.jsonl, and
+ * `--done close` compares close.md's `## Side issues found` with these lines.
  */
-const findingsCommand = id => {
-  const findings = findingsOf(id);
+const findingsCommand = id => console.log(findingsLines(findingsOf(id), id));
+
+const findingsLines = (findings, id) => {
   if (!findings.records.length) {
-    console.log(`${id} · no records`);
-    return;
+    return `${id} · no records`;
   }
   const of = kind => findings.records.filter(r => r.kind === kind);
   const [issues, changes, defects] = [
@@ -832,7 +1041,7 @@ const findingsCommand = id => {
   const answer = record => {
     const given = findings.answers.get(record.id);
     return given
-      ? `${given.value}${given.fix ? ` ${given.fix}` : ''}${given.note ? `: ${given.note}` : ''} (${label(given)})`
+      ? `${given.value}${given.fix ? ` ${given.fix}` : ''}${given.note ? `: ${given.note}` : ''} (${who(given)})`
       : '—';
   };
   const table = (head, rows) =>
@@ -844,22 +1053,74 @@ const findingsCommand = id => {
           ...rows.map(row => `| ${row.map(escapeCell).join(' | ')} |`),
         ]
       : [];
-  console.log(
-    [
-      `${id} · ${plural(findings.records.length, 'record')}: ${plural(issues.length, 'side issue')} (${unansweredOf(findings, 'side-issue').length} unanswered), ${plural(changes.length, 'change')} outside git, ${plural(defects.length, 'in-task defect')} (${unansweredOf(findings, 'defect').length} open)`,
-      ...table(
-        ['id', 'phase', 'side issue', 'evidence', 'answer'],
-        issues.map(r => [r.id, label(r), r.text, r.evidence, answer(r)]),
-      ),
-      ...table(
-        ['id', 'phase', 'change outside git', 'undo'],
-        changes.map(r => [r.id, label(r), r.text, r.undo]),
-      ),
-      ...table(
-        ['id', 'phase', 'in-task defect', 'evidence', 'answer'],
-        defects.map(r => [r.id, label(r), r.text, r.evidence, answer(r)]),
-      ),
-    ].join('\n'),
+  return [
+    `${id} · ${plural(findings.records.length, 'record')}: ${plural(issues.length, 'side issue')} (${unansweredOf(findings, 'side-issue').length} unanswered), ${plural(changes.length, 'change')} outside git, ${plural(defects.length, 'in-task defect')} (${unansweredOf(findings, 'defect').length} open)`,
+    ...table(
+      ['id', 'phase', 'side issue', 'evidence', 'answer'],
+      issues.map(r => [r.id, who(r), r.text, r.evidence, answer(r)]),
+    ),
+    ...table(
+      ['id', 'phase', 'change outside git', 'undo'],
+      changes.map(r => [r.id, who(r), r.text, r.undo]),
+    ),
+    ...table(
+      ['id', 'phase', 'in-task defect', 'evidence', 'answer'],
+      defects.map(r => [r.id, who(r), r.text, r.evidence, answer(r)]),
+    ),
+  ].join('\n');
+};
+
+/**
+ * `--audited <file>`: records that the calling session read a report in the
+ * task folder, as an `audit` line holding the file's SHA-256 now. A session
+ * can't audit a report its own phase and attempt wrote. The same session
+ * auditing the same content again writes nothing. `--done` checks these
+ * lines (auditProblems), and the end of a run logs a report none covers.
+ */
+const auditCommand = (id, file) => {
+  const state = liveState(id);
+  const report = reportFiles(id, state).find(r => r.file === file);
+  if (!report) {
+    throw new Exit(
+      1,
+      `${id} · ${file} isn't a report in doc-temp/tasks/${id}/; nothing recorded`,
+    );
+  }
+  const session = callerSession(state);
+  if (session && stampedFor(session, report.stamp)) {
+    throw new Exit(
+      1,
+      `${id} · ${file} is ${label(session)}'s own report; a later session audits it; nothing recorded`,
+    );
+  }
+  const stamp = stampOf(session);
+  const repeat = withFindingsLock(id, () => {
+    const { audits } = findingsOf(id);
+    if (
+      audits.some(
+        a =>
+          a.sha256 === report.sha256 &&
+          a.by === stamp.by &&
+          stampedFor(a, stamp),
+      )
+    ) {
+      return true;
+    }
+    appendFindings(id, [
+      {
+        type: 'audit',
+        file,
+        sha256: report.sha256,
+        ...stamp,
+        at: new Date().toISOString(),
+      },
+    ]);
+    return false;
+  });
+  say(
+    repeat
+      ? `${id} · already audited ${file} as it stands`
+      : `${id} · audited ${file} (${who(stamp)}, ${report.sha256.slice(0, 8)})`,
   );
 };
 
@@ -960,9 +1221,12 @@ const reportFiles = (id, state) => {
       .sort((a, b) => Number(a[1]) - Number(b[1]))
       .map(([file, n]) => ({ file, phase, attempt: Number(n) }));
   const analysis = { phase: 'build', attempt: 1, sections: ['Side issues'] };
+  const plan = { phase: 'build', attempt: 1, sections: [], label: 'plan' };
   return [
     { file: 'requirement-analysis-report.md', ...analysis, label: 'analysis' },
     { file: 'diagnosis-report.md', ...analysis, label: 'analysis' },
+    { file: 'requirement-imp-plan.md', ...plan },
+    { file: 'diagnosis-imp-plan.md', ...plan },
     { file: 'build.md', phase: 'build', attempt: 1 },
     ...numbered('check'),
     ...numbered('look'),
@@ -970,14 +1234,47 @@ const reportFiles = (id, state) => {
     { file: 'close.md', phase: 'close', attempt: sessions('close') },
   ]
     .filter(report => names.includes(report.file))
-    .map(({ file, phase, attempt, ...rest }) => ({
-      file,
-      stamp: { phase, attempt },
-      label: rest.label ?? label({ phase, attempt }),
-      sections: rest.sections ?? PHASES[phase].sections,
-      text: readFileSync(join(dir, file), 'utf8'),
-    }));
+    .map(({ file, phase, attempt, ...rest }) => {
+      const bytes = readFileSync(join(dir, file));
+      return {
+        file,
+        stamp: { phase, attempt },
+        label: rest.label ?? label({ phase, attempt }),
+        sections: rest.sections ?? PHASES[phase].sections,
+        text: bytes.toString('utf8'),
+        sha256: sha256(bytes),
+      };
+    });
 };
+
+const unknownFiles = id =>
+  existsSync(taskDir(id))
+    ? readdirSync(taskDir(id)).filter(
+        name => ![...SCRIPT_FILES, ...REPORT_FILES].some(p => p.test(name)),
+      )
+    : [];
+
+const headingTripwire = (id, report) =>
+  report.text.split(/\r?\n/).flatMap(line => {
+    if (
+      !/^#{1,3}\s/.test(line) ||
+      !/side issue/i.test(line) ||
+      /^###\s+FIX-/.test(line) ||
+      headingPattern('Side issues').test(line) ||
+      (report.file === 'close.md' &&
+        headingPattern('Side issues found').test(line))
+    ) {
+      return [];
+    }
+    return [
+      {
+        name: null,
+        missing: false,
+        text: `${report.file} has a heading "${line.trim()}" that reads like a side-issues section: record its items with node scripts/task-next.mjs ${id} --record side-issue …, then remove the heading`,
+        body: [],
+      },
+    ];
+  });
 
 /**
  * What breaks a report's section rules, as { name, missing, text, body }: a
@@ -986,10 +1283,11 @@ const reportFiles = (id, state) => {
  * session record of its kind under the report's stamp (the owner's records
  * don't count). close.md's `## Decisions taken for you` holds `None` or one
  * table headed phase | question | kind | choice | why, and its
- * `## Commit message` one fenced block.
+ * `## Commit message` one fenced block. Any heading that reads like another
+ * side-issues section is a problem too (headingTripwire).
  */
-const sectionProblems = (id, report, findings) =>
-  report.sections.flatMap(name => {
+const sectionProblems = (id, report, findings) => [
+  ...report.sections.flatMap(name => {
     const bodies = sectionBodies(report.text, name);
     const body = trimmed(bodies.flat());
     const problem = text => [{ name, missing: false, text, body }];
@@ -1021,11 +1319,7 @@ const sectionProblems = (id, report, findings) =>
       kind &&
       body[0] === 'Recorded' &&
       !findings.records.some(
-        r =>
-          r.kind === kind &&
-          r.by === 'session' &&
-          r.phase === report.stamp.phase &&
-          r.attempt === report.stamp.attempt,
+        r => r.kind === kind && stampedFor(r, report.stamp),
       )
     ) {
       return problem(
@@ -1043,18 +1337,196 @@ const sectionProblems = (id, report, findings) =>
       );
     }
     return [];
-  });
+  }),
+  ...headingTripwire(id, report),
+];
 
 const reportName = state =>
   state.phase === 'check' ? `check-${state.attempt}.md` : `${state.phase}.md`;
 
+const unfenced = lines =>
+  lines.length >= 2 && /^```/.test(lines[0]) && /^```\s*$/.test(lines.at(-1))
+    ? lines.slice(1, -1)
+    : lines;
+
+/**
+ * What breaks close.md's fixed shape at `--done close`: its `#` and `##`
+ * headings are exactly PHASES.close's sections, in order; `## Side issues
+ * found` is what `--findings` prints now; `## Drafted backlog entries` holds
+ * None, or one `Draft for S<n>:` block per open side issue and none for
+ * anything else; `## Sweep` isn't empty; `## Commit check` holds one line,
+ * which for an OK result starts `commit check: passed (`.
+ */
+const closeShapeProblems = (id, report, findings, word) => {
+  const names = PHASES.close.sections;
+  const headings = withoutResult(report.text).filter(line =>
+    /^#{1,2}\s/.test(line),
+  );
+  const problems = [];
+  const at = names.findIndex(
+    (name, i) => !headings[i] || !headingPattern(name).test(headings[i]),
+  );
+  if (at >= 0 || headings.length > names.length) {
+    const difference =
+      at >= 0
+        ? `${headings[at] ? `"${headings[at].trim()}"` : 'nothing'} where "## ${names[at]}" belongs`
+        : `"${headings[names.length].trim()}" after "## ${names.at(-1)}"`;
+    problems.push(
+      `close.md's headings must be exactly ${names.map(name => `## ${name}`).join(', ')}, in that order: ${difference}`,
+    );
+  }
+  const body = name => {
+    const bodies = sectionBodies(report.text, name);
+    return bodies.length ? trimmed(bodies[0]) : null;
+  };
+  const view = body('Side issues found');
+  if (
+    view &&
+    unfenced(view).join('\n') !==
+      trimmed(findingsLines(findings, id).split('\n')).join('\n')
+  ) {
+    problems.push(
+      `close.md's "## Side issues found" isn't what --findings prints now: record any side issue it adds with node scripts/task-next.mjs ${id} --record side-issue …, then paste --findings' output again`,
+    );
+  }
+  const drafts = body('Drafted backlog entries');
+  if (drafts) {
+    const open = unansweredOf(findings, 'side-issue').map(r => r.id);
+    const none = drafts.length === 1 && drafts[0] === 'None';
+    const ids = none
+      ? []
+      : drafts.flatMap(line => /^Draft for ([SOD]\d+):$/.exec(line)?.[1] ?? []);
+    if (!none && !/^Draft for [SOD]\d+:$/.test(drafts[0] ?? '')) {
+      problems.push(
+        `close.md's "## Drafted backlog entries" must hold None, or one "Draft for S<n>:" block per unanswered side issue`,
+      );
+    }
+    const extra = [
+      ...new Set(
+        ids.filter((x, i) => !open.includes(x) || ids.indexOf(x) !== i),
+      ),
+    ];
+    const missing = open.filter(x => !ids.includes(x));
+    if (extra.length) {
+      problems.push(
+        `close.md drafts an entry for ${extra.join(', ')}, which ${extra.length === 1 ? "isn't" : "aren't"} an unanswered side issue`,
+      );
+    }
+    if (missing.length) {
+      problems.push(`close.md has no draft for ${missing.join(', ')}`);
+    }
+  }
+  const sweep = body('Sweep');
+  if (sweep && !sweep.length) {
+    problems.push(`close.md's "## Sweep" is empty`);
+  }
+  const check = body('Commit check');
+  if (
+    check &&
+    (check.length !== 1 ||
+      (word === 'OK' && !check[0].startsWith('commit check: passed (')))
+  ) {
+    problems.push(
+      `close.md's "## Commit check" must hold the commit check's one line`,
+    );
+  }
+  return problems;
+};
+
+/**
+ * Whether an audit covers `report` as it now stands: one holding the
+ * report's SHA-256, made by a session after the report's writer in
+ * `state.sessions` (any session when the writer has none). With `owner`, the
+ * owner's audits count too.
+ */
+const coveredBy = (report, findings, state, owner = false) => {
+  const index = stamp =>
+    (state?.sessions ?? []).findIndex(s => stampedFor(s, stamp));
+  const writer = index(report.stamp);
+  return findings.audits.some(
+    a =>
+      a.sha256 === report.sha256 &&
+      (a.by === 'session' ? writer < 0 || index(a) > writer : owner),
+  );
+};
+
+/**
+ * The reads `--done` requires of the current session, each of a report as it
+ * now stands: check #1 audits the Build's reports (the analysis report, the
+ * plan, build.md), a later Check the previous Check's report, and Close the
+ * look's reports and the last Check's. At Close every other report but
+ * close.md must also be covered by a later session's audit (coveredBy).
+ */
+const auditProblems = (state, reports, findings) => {
+  const id = state.task;
+  const step = label(state);
+  const checks = reports.filter(r => r.stamp.phase === 'check');
+  const required =
+    state.phase === 'check'
+      ? state.attempt === 1
+        ? reports.filter(r => r.stamp.phase === 'build')
+        : checks.filter(r => r.stamp.attempt < state.attempt).slice(-1)
+      : [...reports.filter(r => r.stamp.phase === 'look'), ...checks.slice(-1)];
+  const mine = findings.audits.filter(
+    a => a.by === 'session' && stampedFor(a, state),
+  );
+  const problems = required.flatMap(report => {
+    if (mine.some(a => a.sha256 === report.sha256)) {
+      return [];
+    }
+    return [
+      {
+        file: report.file,
+        text: mine.some(a => a.file === report.file)
+          ? `${report.file} changed after ${step} audited it: read it again, then run node scripts/task-next.mjs ${id} --audited ${report.file}`
+          : `${report.file} hasn't been read by ${step}: read it for side issues, record each with node scripts/task-next.mjs ${id} --record side-issue …, then run node scripts/task-next.mjs ${id} --audited ${report.file}`,
+      },
+    ];
+  });
+  if (state.phase === 'close') {
+    for (const report of reports) {
+      if (
+        report.file !== 'close.md' &&
+        !required.includes(report) &&
+        !coveredBy(report, findings, state)
+      ) {
+        problems.push({
+          file: report.file,
+          text: `${report.file} was never read by a later session: read it, then run node scripts/task-next.mjs ${id} --audited ${report.file}`,
+        });
+      }
+    }
+  }
+  return problems;
+};
+
+const requiredProblems = (state, reports) =>
+  (REQUIRED_AT_BUILD[state.build] ?? [])
+    .filter(([file]) => !reports.some(r => r.file === file))
+    .map(([file, what]) => ({
+      file,
+      text: `no ${file} in doc-temp/tasks/${state.task}/: the Build saves its ${what} under that name`,
+    }));
+
 const readResult = (state, findings) => {
   const file = reportName(state);
-  const path = join(taskDir(state.task), file);
-  if (!existsSync(path)) {
-    return { word: 'BLOCKED', reason: `no ${file}`, files: [file] };
+  const id = state.task;
+  const reports = reportFiles(id, state);
+  const own = reports.find(report => report.file === file);
+  const unknown = unknownFiles(id).map(name => ({
+    file: name,
+    text: `doc-temp/tasks/${id}/${name} isn't a file this workflow reads: put what it holds in ${file} and delete it`,
+  }));
+  if (!own) {
+    return {
+      word: 'BLOCKED',
+      reason: [`no ${file}`, unknown.map(u => u.text).join('; ')]
+        .filter(Boolean)
+        .join('; also '),
+      files: [file, ...unknown.map(u => u.file)],
+    };
   }
-  const text = readFileSync(path, 'utf8');
+  const { text } = own;
   const lines = trimmed(text.split(/\r?\n/));
   const match = /^RESULT: (\w+)$/.exec(lines.at(-1) ?? '');
   let word = match?.[1];
@@ -1069,27 +1541,39 @@ const readResult = (state, findings) => {
     reason = lines.at(-2) ?? null;
   }
   const stamp = { phase: state.phase, attempt: state.attempt };
-  const reports = [
-    ...(state.phase === 'build'
-      ? reportFiles(state.task, state).filter(r => r.label === 'analysis')
+  const checked =
+    state.phase === 'build'
+      ? reports.filter(report => report.stamp.phase === 'build')
+      : [{ ...own, stamp, sections: PHASES[state.phase].sections }];
+  const withFile = report => problem => ({ ...problem, file: report.file });
+  const problems = [
+    ...checked.flatMap(report =>
+      sectionProblems(id, report, findings).map(withFile(report)),
+    ),
+    ...(state.phase === 'build' ? requiredProblems(state, reports) : []),
+    ...(state.phase === 'close'
+      ? [
+          ...closeShapeProblems(id, own, findings, word).map(problem => ({
+            file,
+            text: problem,
+          })),
+          ...reports
+            .filter(report => report.file !== file)
+            .flatMap(report =>
+              sectionProblems(id, report, findings)
+                .filter(problem => !problem.missing)
+                .map(withFile(report)),
+            ),
+        ]
       : []),
-    { file, stamp, sections: PHASES[state.phase].sections, text },
+    ...(['check', 'close'].includes(state.phase)
+      ? auditProblems(state, reports, findings)
+      : []),
+    ...unknown,
   ];
-  const problems = reports.flatMap(report =>
-    sectionProblems(state.task, report, findings).map(problem => ({
-      ...problem,
-      file: report.file,
-    })),
-  );
   if (
     word === 'REOPEN' &&
-    !findings.records.some(
-      r =>
-        r.kind === 'defect' &&
-        r.by === 'session' &&
-        r.phase === 'look' &&
-        r.attempt === state.attempt,
-    )
+    !findings.records.some(r => r.kind === 'defect' && stampedFor(r, stamp))
   ) {
     problems.push({
       file,
@@ -1118,11 +1602,25 @@ const readResult = (state, findings) => {
 const sessionName = (id, phase, attempt) =>
   phase === 'check' ? `${id} · check #${attempt}` : `${id} · ${phase}`;
 
-const launch = (state, phase, attempt, skill = `task-${phase}`) => {
+const launch = (
+  state,
+  phase,
+  attempt,
+  skill = `task-${phase}`,
+  onNoId = null,
+) => {
   const name = sessionName(state.task, phase, attempt);
   const baseline = phase === 'check' || phase === 'look' ? changeHash() : null;
   const lookStart =
-    phase === 'look' ? { head: gitHead(), config: localConfig() } : null;
+    phase === 'look'
+      ? {
+          head: gitHead(),
+          config: localConfig(),
+          docTemp: docTempHashes(),
+          ignored: ignoredPaths(),
+          memory: memoryHashes(),
+        }
+      : null;
   const output = claude([
     '--bg',
     '--name',
@@ -1133,7 +1631,13 @@ const launch = (state, phase, attempt, skill = `task-${phase}`) => {
   ]);
   const shortId = /backgrounded · ([0-9a-f]+)/.exec(output)?.[1];
   if (!shortId) {
-    stop(state, `no session id from claude --bg: ${output.trim()}`);
+    const reason = `no session id from claude --bg: ${output.trim()}`;
+    onNoId?.(reason);
+    stop(
+      state,
+      reason,
+      `node scripts/task-next.mjs ${state.task} --from ${phase}`,
+    );
   }
   const listed = agents();
   state.phase = phase;
@@ -1255,7 +1759,9 @@ const takeLock = id => {
 const staleReason = lock => {
   const holder = loadState(lock.task);
   if (!holder) {
-    return `${lock.task} has no task folder`;
+    return existsSync(taskDir(lock.task))
+      ? `${lock.task} has no state.json`
+      : `${lock.task} has no task folder`;
   }
   return holder.status === 'awaiting commit' && changedPaths().length === 0
     ? `${lock.task} is awaiting commit and the tree is clean`
@@ -1284,22 +1790,35 @@ const summaryOf = (findings, text) => {
   ).filter(row => plain(row[2]) === 'routine');
   const sideIssues = findings.records.filter(
     r =>
-      r.kind === 'side-issue' &&
-      !['fixed', 'same'].includes(findings.answers.get(r.id)?.value),
+      r.kind === 'side-issue' && findings.answers.get(r.id)?.value !== 'same',
   );
+  const settled = r => {
+    const given = findings.answers.get(r.id);
+    return (
+      given?.value === 'confirmed' ||
+      (given?.value === 'fixed' && given.by === 'owner')
+    );
+  };
   return {
     decisions: routine.length,
     planChanges: routine.filter(row => plain(row[1]).startsWith('plan change:'))
       .length,
     sideIssues: sideIssues.length,
-    newSideIssues: sideIssues.filter(r => !findings.answers.has(r.id)).length,
+    newSideIssues: sideIssues.filter(r => isOpen(findings, r)).length,
+    fixedSideIssues: sideIssues.filter(settled).length,
     outsideGit: findings.records.filter(r => r.kind === 'outside-git').length,
   };
 };
 
 const reviewLine = summary => {
-  const { decisions, planChanges, sideIssues, newSideIssues, outsideGit } =
-    summary;
+  const {
+    decisions,
+    planChanges,
+    sideIssues,
+    newSideIssues,
+    fixedSideIssues,
+    outsideGit,
+  } = summary;
   const parts = [
     decisions
       ? `Review the ${plural(decisions, 'decision')} taken for you${planChanges ? ` (${plural(planChanges, 'plan change')})` : ''} in close.md.`
@@ -1310,6 +1829,9 @@ const reviewLine = summary => {
         ? `${plural(sideIssues, 'side issue')} found (${newSideIssues} new); Close asks you where to record the new ones.`
         : `${plural(sideIssues, 'side issue')} found, none new.`,
   ];
+  if (fixedSideIssues) {
+    parts.push(`${fixedSideIssues} fixed and confirmed in this run.`);
+  }
   if (outsideGit) {
     parts.push(
       `${plural(outsideGit, 'change')} outside git listed in close.md.`,
@@ -1345,18 +1867,33 @@ const lookEditRoutes = id =>
   `revert its edits and run node scripts/task-next.mjs ${id} --from look, or keep them and run node scripts/task-next.mjs ${id} --from check so a Check verifies them`;
 
 const lookChanges = state => {
+  const start = state.lookStart;
   const changes = [];
   if (state.changeHashAtLaunch && changeHash() !== state.changeHashAtLaunch) {
-    changes.push('files');
+    changes.push({ key: 'files' });
   }
-  if (state.lookStart && gitHead() !== state.lookStart.head) {
-    changes.push('head');
+  if (start && gitHead() !== start.head) {
+    changes.push({ key: 'head' });
   }
-  if (
-    state.lookStart &&
-    localConfig().join('\n') !== state.lookStart.config.join('\n')
-  ) {
-    changes.push('config');
+  if (start && localConfig().join('\n') !== start.config.join('\n')) {
+    changes.push({ key: 'config' });
+  }
+  const docTemp = start?.docTemp && hashChanges(start.docTemp, docTempHashes());
+  if (docTemp) {
+    changes.push({ key: 'docTemp', detail: docTemp });
+  }
+  const ignored = start?.ignored
+    ? ignoredPaths().filter(
+        path => !start.ignored.includes(path) && !REGENERATED.test(path),
+      )
+    : [];
+  if (ignored.length) {
+    changes.push({ key: 'ignored', detail: ignored.join(', ') });
+  }
+  const memory =
+    start && 'memory' in start && hashChanges(start.memory, memoryHashes());
+  if (memory) {
+    changes.push({ key: 'memory', detail: memory });
   }
   return changes;
 };
@@ -1387,7 +1924,7 @@ const done = (id, phase) => {
   }
   const caller = callerSession(state);
   const session = current(state);
-  if (caller && caller.phase === phase && caller !== session) {
+  if (caller && caller !== session && (caller.id || caller.phase === phase)) {
     throw new Exit(
       2,
       `${id} · this session is ${label(caller)}, but the run is at ${label(state)}; nothing done`,
@@ -1415,21 +1952,27 @@ const done = (id, phase) => {
     const changes = lookChanges(state);
     if (changes.length) {
       const what = {
-        files: 'changed files',
-        head: 'moved HEAD',
-        config: 'changed git config',
+        files: () => 'changed files',
+        head: () => 'moved HEAD',
+        config: () => 'changed git config',
+        docTemp: detail => `wrote under doc-temp (${detail})`,
+        ignored: detail => `added ignored paths (${detail})`,
+        memory: detail => `changed Claude Code memory (${detail})`,
       };
       const blocked =
         word === 'BLOCKED'
           ? ` (it also reported BLOCKED: ${(result.reason ?? 'see its report').replace(/\.$/, '')})`
           : '';
       halt(
-        `the look ${listOf(changes.map(key => what[key]))}; it must only report${blocked}`,
+        `the look ${listOf(changes.map(({ key, detail }) => what[key](detail)))}; it must only report${blocked}`,
         lookEditRoutes(id),
       );
     }
   }
   if (word === 'BLOCKED') {
+    if (session) {
+      session.blockedReason = result.reason ?? 'see its report';
+    }
     halt(
       `${step} blocked: ${result.reason ?? 'see its report'}`,
       reportHint(state, result.files),
@@ -1438,6 +1981,8 @@ const done = (id, phase) => {
   const open = unansweredOf(findings, 'defect');
   const openIds = open.map(r => r.id).join(', ');
   const isAre = open.length === 1 ? 'is' : 'are';
+  const provisional = provisionalFixes(findings);
+  const provisionalIds = provisional.map(r => r.id).join(', ');
   if (phase === 'build') {
     const next = launch(state, 'check', nextAttempt(state, 'check'));
     say(`${id} · build OK → check #${state.attempt} ${started(next)}`);
@@ -1445,6 +1990,15 @@ const done = (id, phase) => {
     if (open.length) {
       halt(
         `${step} passed with ${openIds} open: fix it and answer fixed, or ask the owner and answer not-a-defect`,
+        reportHint(state, [reportName(state)]),
+      );
+    }
+    if (provisional.length) {
+      const fixers = [
+        ...new Set(provisional.map(r => label(findings.answers.get(r.id)))),
+      ];
+      halt(
+        `${step} passed with ${provisionalIds} fixed by ${listOf(fixers)} and not confirmed: check each fix and answer confirmed "<how you verified it>", or reopened "<what is still wrong>" and fix it`,
         reportHint(state, [reportName(state)]),
       );
     }
@@ -1488,6 +2042,12 @@ const done = (id, phase) => {
       halt(
         `in-task defect${open.length === 1 ? '' : 's'} ${openIds} ${isAre} open`,
         `node scripts/task-next.mjs ${id} --from check, so a Check fixes ${open.length === 1 ? 'it' : 'them'}`,
+      );
+    }
+    if (provisional.length) {
+      halt(
+        `${provisionalIds} ${provisional.length === 1 ? 'is' : 'are'} fixed but not confirmed`,
+        `node scripts/task-next.mjs ${id} --from check, so a Check confirms ${provisional.length === 1 ? 'it' : 'them'}`,
       );
     }
     const closeReport = readFileSync(join(taskDir(id), 'close.md'), 'utf8');
@@ -1537,9 +2097,23 @@ const ignoredPaths = () =>
 const sha256 = data => createHash('sha256').update(data).digest('hex');
 
 const refList = () =>
-  git(['for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/tags'])
+  git(['for-each-ref', '--format=%(refname)'])
     .split(/\r?\n/)
-    .filter(Boolean)
+    .filter(ref => ref && ref !== 'refs/stash')
+    .sort();
+
+const globalConfig = () => {
+  const result = gitExit(['config', '--global', '--list']);
+  return result.status === 0
+    ? result.stdout.split(/\r?\n/).filter(Boolean).sort()
+    : [];
+};
+
+const worktreeList = () =>
+  git(['worktree', 'list', '--porcelain'])
+    .split(/\r?\n/)
+    .filter(line => line.startsWith('worktree '))
+    .map(line => line.slice('worktree '.length))
     .sort();
 
 const stashCount = () =>
@@ -1556,15 +2130,44 @@ const dirHashes = (dir, keep) =>
       .map(name => [name, sha256(readFileSync(join(dir, name)))]),
   );
 
+const treeHashes = (dir, keep, skip = () => false, prefix = '') => {
+  const hashes = {};
+  for (const name of existsSync(dir) ? readdirSync(dir).sort() : []) {
+    const path = join(dir, name);
+    if (skip(path)) {
+      continue;
+    }
+    const key = prefix ? `${prefix}/${name}` : name;
+    const info = statSync(path);
+    if (info.isDirectory()) {
+      Object.assign(hashes, treeHashes(path, keep, skip, key));
+    } else if (info.isFile() && keep(name)) {
+      hashes[key] = sha256(readFileSync(path));
+    }
+  }
+  return hashes;
+};
+
 const memoryHashes = () =>
   existsSync(MEMORY_DIR)
-    ? dirHashes(MEMORY_DIR, name => name.endsWith('.md'))
+    ? treeHashes(MEMORY_DIR, name => name.endsWith('.md'))
     : null;
+
+const docTempHashes = () =>
+  treeHashes(
+    DOC_TEMP,
+    () => true,
+    path => [resolve(TASKS), resolve(BACKLOG)].includes(resolve(path)),
+  );
+
+const claudeHomeHashes = () =>
+  dirHashes(CLAUDE_HOME, name => CLAUDE_HOME_FILES.includes(name));
 
 const startingPoint = id => {
   mkdirSync(taskDir(id), { recursive: true });
   copyFileSync(BACKLOG, join(taskDir(id), 'backlog-at-start.md'));
   return {
+    beginHead: gitHead(),
     config: localConfig(),
     ignored: ignoredPaths(),
     backlogHash: sha256(readFileSync(BACKLOG)),
@@ -1572,6 +2175,11 @@ const startingPoint = id => {
     stash: stashCount(),
     hooks: dirHashes(hooksDir(), name => !name.endsWith('.sample')),
     memory: memoryHashes(),
+    hidden: hiddenFiles(),
+    docTemp: docTempHashes(),
+    globalConfig: globalConfig(),
+    claudeHome: claudeHomeHashes(),
+    worktrees: worktreeList(),
     at: new Date().toISOString(),
   };
 };
@@ -1619,6 +2227,16 @@ const lockCommand = id => {
   state.baseline.head ??= gitHead();
   saveState(state);
   say(`${id} · edit lock taken`);
+  const { beginHead, head } = state.baseline;
+  const commits =
+    beginHead && head !== beginHead
+      ? git(['log', '--oneline', `${beginHead}..${head}`]).trim()
+      : '';
+  if (commits) {
+    say(
+      `${id} · commits since --begin: ${commits.split(/\r?\n/).join('; ')}; --discard compares with the commit at --begin`,
+    );
+  }
 };
 
 const inProgress = (holder, id) => {
@@ -1749,6 +2367,12 @@ const commitCheckCommand = () => {
   env.GIT_INDEX_FILE = temp;
   env.FORCE_COLOR = '0';
   env.NO_COLOR = '1';
+  const probe = spawnSync(
+    'node',
+    ['-p', 'process.execPath + " " + process.version'],
+    { env, encoding: 'utf8', windowsHide: true },
+  );
+  const nodeUsed = probe.stdout?.trim() || 'node not found';
   const hookStandIn = process.env.TASK_GIT_HOOK;
   const [file, args] = !hookStandIn
     ? ['git', ['hook', 'run', 'pre-commit']]
@@ -1781,7 +2405,7 @@ const commitCheckCommand = () => {
     if (hook.status !== 0) {
       throw new Exit(
         1,
-        `commit check: the hook failed (exit ${hook.status})\n${outputTail(hook)}`,
+        `commit check: the hook failed (exit ${hook.status}) under ${nodeUsed}\n${outputTail(hook)}`,
       );
     }
     const tree = spawnSync('git', ['write-tree'], {
@@ -1809,13 +2433,8 @@ const commitCheckCommand = () => {
       `commit check: the hook rewrote ${rewritten.join(', ')}; the rewrite is kept`,
     );
   }
-  const node = spawnSync(
-    'node',
-    ['-p', 'process.execPath + " " + process.version'],
-    { env, encoding: 'utf8', windowsHide: true },
-  );
   say(
-    `commit check: passed (${node.stdout?.trim() || 'node not found'}, ${Math.round((Date.now() - started) / 1000)} s)`,
+    `commit check: passed (${nodeUsed}, ${Math.round((Date.now() - started) / 1000)} s)`,
   );
 };
 
@@ -1991,8 +2610,19 @@ const hiddenFiles = () =>
 const hiddenLine = ({ path, flag }) =>
   `hidden from git status: ${path} (${flag}); undo: git update-index --no-${flag} ${path}`;
 
+const startCommit = state =>
+  state?.baseline?.beginHead ?? state?.baseline?.head;
+
+const hiddenSinceStart = state => {
+  const before = state?.baseline?.hidden;
+  return hiddenFiles().filter(
+    file =>
+      !before?.some(old => old.path === file.path && old.flag === file.flag),
+  );
+};
+
 const notBackAtStart = (id, state) => {
-  const head = state?.baseline?.head;
+  const head = startCommit(state);
   const problems = [];
   if (head) {
     if (gitExit(['cat-file', '-e', `${head}^{commit}`]).status !== 0) {
@@ -2018,12 +2648,12 @@ const notBackAtStart = (id, state) => {
   if (dirty.length) {
     problems.push(`uncommitted: ${dirty.join(', ')}`);
   }
-  problems.push(...hiddenFiles().map(hiddenLine));
+  problems.push(...hiddenSinceStart(state).map(hiddenLine));
   return problems.length
     ? [
         `${id} · the repo isn't back where the run started${head ? ` (${head.slice(0, 7)})` : ''}:`,
         ...problems,
-        'Revert them, then run --discard again.',
+        `Revert them, then run --discard again. If a commit isn't this run's, end the run with node scripts/task-next.mjs ${id} --clean instead.`,
       ]
     : [];
 };
@@ -2035,7 +2665,8 @@ const notBackAtStart = (id, state) => {
 const REGENERATED =
   /^(doc-temp|coverage|android\/(.+\/)?build|android\/\.gradle|android\/\.kotlin|android\/app\/\.cxx)(\/|$)/;
 
-const configChanges = (before, after) => {
+const configChanges = (before, after, scope = 'local') => {
+  const what = scope === 'local' ? 'git config' : 'global git config';
   const group = lines => {
     const keys = new Map();
     for (const line of lines) {
@@ -2058,15 +2689,16 @@ const configChanges = (before, after) => {
     }
     if (!old.length) {
       return [
-        `git config: ${key} was added; undo: git config --local --unset-all ${key}`,
+        `${what}: ${key} was added; undo: git config --${scope} --unset-all ${key}`,
       ];
     }
+    const removed = scope === 'global' && !(now.get(key) ?? []).length;
     return old.length === 1
       ? [
-          `git config: ${key} changed; undo: git config --local ${key} ${quote(old[0])}`,
+          `${what}: ${key} ${removed ? 'was removed' : 'changed'}; undo: git config --${scope} ${key} ${quote(old[0])}`,
         ]
       : [
-          `git config: ${key} changed; edit .git/config: ${key} was ${old.join(', ')}`,
+          `${what}: ${key} changed; edit ${scope === 'local' ? '.git/config' : 'the global git config'}: ${key} was ${old.join(', ')}`,
         ];
   });
 };
@@ -2089,16 +2721,18 @@ const hashChanges = (before, after) => {
  * What changed outside git since the run's starting point, for the owner to
  * undo: commits since the start (--discard only), local git config, new
  * ignored paths, the backlog, refs, stash entries, `.git/hooks`, Claude Code
- * memory, files an index flag hides (--clean only; --discard refuses them),
- * then each outside-git record. A starting point from before refs were
- * recorded gets one "not recorded" line in place of the four it lacks.
+ * memory, `doc-temp/`, global git config, `~/.claude` settings, worktrees,
+ * files an index flag set during the run hides (--clean only; --discard
+ * refuses them), then each outside-git record. A starting point recorded
+ * before some of these gets one "not recorded" line naming them.
  */
 const driftLines = (state, mode, findings, folder) => {
   const lines = [];
   const base = state.baseline;
   if (base) {
-    if (mode === 'discard' && base.head) {
-      const commits = git(['log', '--oneline', `${base.head}..HEAD`]).trim();
+    const start = startCommit(state);
+    if (mode === 'discard' && start) {
+      const commits = git(['log', '--oneline', `${start}..HEAD`]).trim();
       if (commits) {
         lines.push(
           `commits since the start (no net change): ${commits.split(/\r?\n/).join('; ')}`,
@@ -2150,28 +2784,71 @@ const driftLines = (state, mode, findings, folder) => {
           `Claude Code memory changed since the start: ${memory} (in ${MEMORY_DIR})`,
         );
       }
-    } else {
-      lines.push('not recorded at the start: refs, stash, hooks, memory');
+    }
+    if (base.docTemp) {
+      const docTemp = hashChanges(base.docTemp, docTempHashes());
+      if (docTemp) {
+        lines.push(`doc-temp changed since the start: ${docTemp}`);
+      }
+      lines.push(...configChanges(base.globalConfig, globalConfig(), 'global'));
+      const home = claudeHomeHashes();
+      for (const name of [
+        ...new Set([...Object.keys(base.claudeHome), ...Object.keys(home)]),
+      ].sort()) {
+        if (base.claudeHome[name] !== home[name]) {
+          lines.push(`~/.claude/${name} changed since the start`);
+        }
+      }
+      const worktrees = worktreeList();
+      const added = worktrees.filter(path => !base.worktrees.includes(path));
+      const gone = base.worktrees.filter(path => !worktrees.includes(path));
+      if (added.length) {
+        lines.push(`new worktrees since the start: ${added.join(', ')}`);
+      }
+      if (gone.length) {
+        lines.push(`worktrees gone since the start: ${gone.join(', ')}`);
+      }
+    }
+    const unrecorded = [
+      ...(base.refs ? [] : ['refs', 'stash', 'hooks', 'memory']),
+      ...(base.docTemp
+        ? []
+        : ['doc-temp', 'global git config', '~/.claude', 'worktrees']),
+    ];
+    if (unrecorded.length) {
+      lines.push(`not recorded at the start: ${unrecorded.join(', ')}`);
     }
   }
   if (mode === 'clean') {
-    lines.push(...hiddenFiles().map(hiddenLine));
+    lines.push(...hiddenSinceStart(state).map(hiddenLine));
   }
-  for (const record of findings.records) {
-    if (record.kind === 'outside-git') {
-      lines.push(`${label(record)}: ${record.text} (undo: ${record.undo})`);
-    }
-  }
+  lines.push(...outsideGitLines(findings));
   return lines;
 };
+
+const outsideGitLines = findings =>
+  findings.records
+    .filter(record => record.kind === 'outside-git')
+    .map(record => `${who(record)}: ${record.text} (undo: ${record.undo})`);
 
 const cut = (text, file) =>
   text.length > 300
     ? `${text.slice(0, 300)}… (full text in ${file}, archived with the run)`
     : text;
 
+const findingsAtEnd = id => {
+  try {
+    return { findings: findingsOf(id), missing: false };
+  } catch (error) {
+    if (!error.missingRecords) {
+      throw error;
+    }
+    return { findings: foldFindings([]), missing: true };
+  }
+};
+
 const endPlan = (id, state) => {
-  const findings = findingsOf(id);
+  const { findings, missing } = findingsAtEnd(id);
   const handedOff =
     state?.sessions?.some(s => s.phase === 'close' && s.result) ?? false;
   const logged = (key, status) =>
@@ -2190,14 +2867,15 @@ const endPlan = (id, state) => {
           cells: [
             date,
             id,
-            label(record),
+            who(record),
             'unreviewed',
             `${record.text} (${record.id})`,
             record.evidence,
           ],
         }));
   const held = [];
-  for (const report of reportFiles(id, state)) {
+  const reports = reportFiles(id, state);
+  for (const report of reports) {
     for (const problem of sectionProblems(id, report, findings)) {
       if (problem.name === 'Side issues') {
         const section = `${report.file}#Side issues`;
@@ -2230,11 +2908,57 @@ const endPlan = (id, state) => {
       }
     }
   }
+  const unread = (section, text, label, evidence) => {
+    if (!logged(section, 'unreviewed')) {
+      rows.push({
+        id: null,
+        section,
+        text,
+        cells: [date, id, label, 'unreviewed', text, evidence],
+      });
+    }
+  };
+  const awaited =
+    state?.status === 'awaiting commit' ||
+    (state?.sessions ?? []).some(s => s.phase === 'close' && s.result === 'OK');
+  for (const report of reports) {
+    if (
+      !(report.file === 'close.md' && awaited) &&
+      !coveredBy(report, findings, state, true)
+    ) {
+      unread(
+        `${report.file}#audit`,
+        `${report.file} was never read by a later session; read it for side issues`,
+        report.label,
+        `${report.file}, archived with the run`,
+      );
+    }
+  }
+  for (const name of unknownFiles(id)) {
+    unread(
+      `${name}#unknown`,
+      `${name} isn't a file this workflow reads; read it for side issues`,
+      '—',
+      `${name}, archived with the run`,
+    );
+  }
+  if (missing) {
+    unread(
+      'findings.jsonl#missing',
+      'findings.jsonl was missing when the run ended; read the archived reports for side issues',
+      '—',
+      "the run's folder, archived",
+    );
+  }
   return {
     findings,
     rows,
     held,
     open: unansweredOf(findings, 'defect'),
+    blocked: (state?.sessions ?? [])
+      .filter(s => s.blockedReason)
+      .map(s => `${label(s)} blocked: ${s.blockedReason}`),
+    missing,
   };
 };
 
@@ -2247,7 +2971,7 @@ const unansweredAfterClose = (id, state) => {
   if (!state?.sessions?.some(s => s.phase === 'close' && s.result)) {
     return [];
   }
-  const open = unansweredOf(findingsOf(id), 'side-issue');
+  const open = unansweredOf(findingsAtEnd(id).findings, 'side-issue');
   if (!open.length) {
     return [];
   }
@@ -2262,13 +2986,17 @@ const unansweredAfterClose = (id, state) => {
  * refusals pass and the sessions are removed, and --begin or --start over a
  * folder without state (mode `begin`). Logs to the noted log, as
  * `unreviewed` and once per item, each side issue still unanswered (unless
- * Close handed off) and each report's missing or malformed `## Side issues`;
- * saves the state as finished (a minimal `abandoned` one for a folder without
- * state) and archives the folder; then prints the devices, the drift and what
- * else is left. Returns the archive failure, or null.
+ * Close handed off), each report's missing or malformed `## Side issues`,
+ * each report no later session read, each unknown file and a missing records
+ * file; saves the state as finished (a minimal `abandoned` one for a folder
+ * without state) and archives the folder; then prints the devices, the drift
+ * and what else is left. Returns the archive failure, or null.
  */
 const endOfRun = (id, state, mode, left = []) => {
   const plan = endPlan(id, state);
+  if (plan.missing && plan.rows.length && state?.run) {
+    writeRunLine(state);
+  }
   if (plan.rows.length) {
     for (const row of plan.rows) {
       appendNoted(row.cells);
@@ -2300,11 +3028,22 @@ const endOfRun = (id, state, mode, left = []) => {
   const folder = name
     ? `doc-temp/tasks/_archive/${name}`
     : `doc-temp/tasks/${id}`;
+  const leftLines = [
+    ...plan.held,
+    ...plan.open.map(
+      record =>
+        `open in-task defect ${record.id} (${who(record)}): ${record.text}`,
+    ),
+    ...plan.blocked,
+  ];
   if (mode === 'begin') {
     if (name) {
       say(
         `${id} · archived files an earlier run left without state to ${folder}/`,
       );
+    }
+    for (const line of [...outsideGitLines(plan.findings), ...leftLines]) {
+      say(`${id} · ${line}`);
     }
     return failure;
   }
@@ -2326,11 +3065,7 @@ const endOfRun = (id, state, mode, left = []) => {
   );
   for (const line of [
     ...driftLines(ended, mode, plan.findings, folder),
-    ...plan.held,
-    ...plan.open.map(
-      record =>
-        `open in-task defect ${record.id} (${label(record)}): ${record.text}`,
-    ),
+    ...leftLines,
   ]) {
     say(`${id} · ${line}`);
   }
@@ -2428,9 +3163,16 @@ const beginCommand = (id, diagnose) => {
   });
   state.baseline = startingPoint(id);
   saveState(state);
+  writeRunLine(state);
   say(`${id} · run begun by this session`);
 };
 
+/**
+ * `--start [--diagnose]`: launches the Build as a background session. The
+ * state, the records file and the starting point are written before the
+ * launch, and all three are removed again when the launch fails, so a failed
+ * `--start` leaves nothing to continue or clean.
+ */
 const startCommand = (id, diagnose) => {
   const existing = loadState(id);
   if (existing && !FINISHED.includes(existing.status)) {
@@ -2446,14 +3188,36 @@ const startCommand = (id, diagnose) => {
   clearFolder(id, existing);
   warnLeftSessions(id);
   const state = newState(id, diagnose ? 'diagnose' : 'requirements');
-  const next = launch(
-    state,
-    'build',
-    1,
-    diagnose ? 'task-diagnose' : 'task-build',
-  );
   state.baseline = startingPoint(id);
   saveState(state);
+  writeRunLine(state);
+  let next;
+  try {
+    next = launch(
+      state,
+      'build',
+      1,
+      diagnose ? 'task-diagnose' : 'task-build',
+      reason => {
+        throw new Exit(
+          1,
+          `${id} · ${reason}; nothing started; run node scripts/task-next.mjs ${id} --start again`,
+        );
+      },
+    );
+  } catch (error) {
+    for (const name of [
+      'state.json',
+      'findings.jsonl',
+      'backlog-at-start.md',
+    ]) {
+      rmSync(join(taskDir(id), name), { force: true });
+    }
+    if (existsSync(taskDir(id)) && !readdirSync(taskDir(id)).length) {
+      rmSync(taskDir(id), { recursive: true, force: true });
+    }
+    throw error;
+  }
   say(`${id} · build ${started(next)}`);
 };
 
@@ -2477,25 +3241,33 @@ const fromCommand = (id, phase) => {
   }
   if (phase === 'look' && state.phase === 'look') {
     const what = {
-      files: 'the tree changed',
-      head: 'HEAD moved',
-      config: 'git config changed',
+      files: () => 'the tree changed',
+      head: () => 'HEAD moved',
+      config: () => 'git config changed',
+      docTemp: detail => `doc-temp changed (${detail})`,
+      ignored: detail => `ignored paths were added (${detail})`,
+      memory: detail => `Claude Code memory changed (${detail})`,
     };
     const changes = lookChanges(state);
     if (changes.length) {
       throw new Exit(
         1,
-        `${id} · ${listOf(changes.map(key => what[key]))} since the look started; ${lookEditRoutes(id)}`,
+        `${id} · ${listOf(changes.map(({ key, detail }) => what[key](detail)))} since the look started; ${lookEditRoutes(id)}`,
       );
     }
   }
   const findings = findingsOf(id);
-  const malformed = reportFiles(id, state).flatMap(report =>
-    sectionProblems(id, report, findings).filter(problem => !problem.missing),
-  );
+  const malformed = [
+    ...reportFiles(id, state).flatMap(report =>
+      sectionProblems(id, report, findings).filter(problem => !problem.missing),
+    ),
+    ...unknownFiles(id).map(name => ({
+      text: `doc-temp/tasks/${id}/${name} isn't a file this workflow reads: put what it holds in a report and delete it`,
+    })),
+  ];
   const refusals = malformed.length
     ? [
-        `${id} · ${malformed.map(problem => problem.text).join('; ')}; fix the report, then run the same command again`,
+        `${id} · ${malformed.map(problem => problem.text).join('; ')}; fix the report, then run the same command again, or, if that session is gone, record its items yourself with --record, then write Recorded`,
       ]
     : [];
   if (phase === 'close') {
@@ -2509,6 +3281,12 @@ const fromCommand = (id, phase) => {
     if (open.length) {
       refusals.push(
         `${id} · in-task defect${open.length === 1 ? '' : 's'} ${open.map(r => r.id).join(', ')} ${open.length === 1 ? 'is' : 'are'} open; run node scripts/task-next.mjs ${id} --from check`,
+      );
+    }
+    const provisional = provisionalFixes(findings);
+    if (provisional.length) {
+      refusals.push(
+        `${id} · ${provisional.map(r => r.id).join(', ')} ${provisional.length === 1 ? 'is' : 'are'} fixed but not confirmed; run node scripts/task-next.mjs ${id} --from check`,
       );
     }
   }
@@ -2544,7 +3322,7 @@ const discardCommand = id => {
   if (!state && !folderWithoutState(id)) {
     return noFolder(id);
   }
-  if (!state?.baseline?.head) {
+  if (!startCommit(state)) {
     say(`${id} · no starting commit recorded; checked the working tree only`);
   }
   const refusals = [
@@ -2595,7 +3373,8 @@ const cleanCommand = (id, force) => {
 };
 
 const statusCommand = () => {
-  const listed = agents();
+  const listing = readListing();
+  const listed = listing.listed ?? [];
   const states = [];
   if (!existsSync(TASKS)) {
     console.log('no tasks');
@@ -2657,12 +3436,18 @@ const statusCommand = () => {
       `${task}  session left  ${agent.id} (${name}, ${agent.state}) · remove it with claude rm ${agent.id}`,
     );
   }
+  if (!listing.listed) {
+    throw new Exit(
+      2,
+      `couldn't list sessions (claude agents failed: ${listing.error}); sessions waiting on you aren't shown`,
+    );
+  }
 };
 
 const USAGE = [
-  'usage: node scripts/task-next.mjs <FIX-ID> --begin [--diagnose] | --done <phase> | --lock | --unchanged | --start [--diagnose] | --from check|look|close | --clean [--force] | --discard | --needs-device | --device-passed | --commit-check | --findings',
+  'usage: node scripts/task-next.mjs <FIX-ID> --begin [--diagnose] | --done <phase> | --lock | --unchanged | --start [--diagnose] | --from check|look|close | --clean [--force] | --discard | --needs-device | --device-passed | --commit-check | --findings | --audited <file>',
   '       node scripts/task-next.mjs <FIX-ID> --record side-issue|defect "<text>" --evidence "<evidence>" | --record outside-git "<change>" --undo "<undo>"',
-  '       node scripts/task-next.mjs <FIX-ID> --answer <id> covered|closed|filed|cites FIX-<n> | noted | same <id> | fixed "<note>" | not-a-defect "<note>"',
+  '       node scripts/task-next.mjs <FIX-ID> --answer <id> covered|closed|filed|cites FIX-<n> | noted | same <id> | fixed|confirmed|reopened|not-a-defect "<note>"',
   '       node scripts/task-next.mjs --status | --needs-device | --commit-check',
 ].join('\n');
 
@@ -2706,6 +3491,11 @@ const main = args => {
       return recordCommand(id, args.slice(2));
     case '--answer':
       return answerCommand(id, args.slice(2));
+    case '--audited':
+      if (!value || args.length !== 3) {
+        throw new Exit(2, USAGE);
+      }
+      return auditCommand(id, value);
     case '--done':
       if (!PHASES[value]) {
         throw new Exit(2, USAGE);

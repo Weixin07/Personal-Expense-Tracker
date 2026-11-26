@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'child_process';
+import { createHash } from 'crypto';
 import {
   chmodSync,
   closeSync,
@@ -6,6 +7,7 @@ import {
   mkdirSync,
   openSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   utimesSync,
@@ -14,6 +16,8 @@ import {
 } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+
+jest.setTimeout(60_000);
 
 const REPO_ROOT = join(__dirname, '..', '..');
 const SCRIPT = join(REPO_ROOT, 'scripts', 'task-next.mjs');
@@ -28,7 +32,8 @@ const SCRIPT = join(REPO_ROOT, 'scripts', 'task-next.mjs');
  * the list. STUB_STOP_FAIL and STUB_RM_FAIL name an id whose `stop` or `rm`
  * fails; `rm` fails with the message the real CLI gave when its background
  * service didn't answer. STUB_RM_WRITE names a file every `rm` writes, a
- * removal that changes the tree.
+ * removal that changes the tree. STUB_AGENTS_FAIL makes `agents` exit 1, and
+ * STUB_BG_NO_ID makes `--bg` print no session id.
  */
 const STUB = `import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
@@ -46,8 +51,14 @@ const nextId = () => {
 };
 const nameOf = () => (args.includes('--name') ? args[args.indexOf('--name') + 1] : 'unnamed');
 if (args[0] === 'agents') {
+  if (process.env.STUB_AGENTS_FAIL) {
+    process.stderr.write('the background service is restarting');
+    process.exit(1);
+  }
   const terminal = { id: null, sessionId: 'typed-session', name: 'terminal', kind: 'interactive', state: null, status: 'busy', pid: 1 };
   process.stdout.write(JSON.stringify([terminal, ...agents]));
+} else if (args[0] === '--bg' && process.env.STUB_BG_NO_ID) {
+  process.stdout.write('something else\\n');
 } else if (args[0] === '--bg') {
   const id = nextId();
   agents.push({ id, sessionId: id + '-0000-4000-8000-000000000000', name: nameOf(), kind: 'background', state: 'working', status: 'busy', pid: 4242 });
@@ -130,10 +141,8 @@ const OWNER = '';
 
 const SECTIONS = '## Side issues\n\nNone\n\n## Outside git\n\nNone\n\n';
 const LOOK_SECTIONS = `## In-task defects\n\nNone\n\n${SECTIONS}`;
-const CLOSE_HEAD = '## Side issues found\n\nNone\n\n## Outside git\n\nNone\n\n';
-const CLOSE_SECTIONS = `${CLOSE_HEAD}## Decisions taken for you\n\nNone\n\n`;
-const closeReport = (message = 'A subject\n\nA body.') =>
-  `${CLOSE_SECTIONS}## Commit message\n\n\`\`\`\n${message}\n\`\`\`\nRESULT: OK\n`;
+const REPORT_NAME =
+  /^(requirement-analysis-report|diagnosis-report|requirement-imp-plan|diagnosis-imp-plan|build|look|check-\d+|look-\d+)\.md$/;
 
 type Session = {
   phase: string;
@@ -233,6 +242,8 @@ const run = (args: string[], env: Record<string, string> = {}) => {
       TASK_GIT_HOOK: join(stubDir, 'hook.mjs'),
       TASK_COMMIT_PATH: process.env.PATH ?? '',
       TASK_MEMORY_DIR: join(stubDir, 'memory'),
+      TASK_CLAUDE_HOME: join(stubDir, 'claude-home'),
+      GIT_CONFIG_GLOBAL: join(stubDir, 'gitconfig'),
       STUB_DIR: stubDir,
       CLAUDE_CODE_EXECPATH: '',
       CLAUDE_CODE_SESSION_ID: 'typed-session',
@@ -269,13 +280,17 @@ const patchState = (id: string, change: Partial<TaskState>) =>
     JSON.stringify({ ...state(id), ...change }),
   );
 
-const findings = (id = 'FIX-1'): Finding[] =>
+const findingLines = (id = 'FIX-1'): Finding[] =>
   existsSync(taskFile(id, 'findings.jsonl'))
     ? readFileSync(taskFile(id, 'findings.jsonl'), 'utf8')
         .split('\n')
         .filter(Boolean)
         .map(line => JSON.parse(line))
     : [];
+
+/** The records file's lines after its `run` line, which every run opens with. */
+const findings = (id = 'FIX-1'): Finding[] =>
+  findingLines(id).filter(line => line.type !== 'run');
 
 const notedPath = () => join(repo, 'doc-temp', 'tasks', 'side-issues-noted.md');
 
@@ -322,10 +337,101 @@ const leftover = (name: string): Agent => ({
 
 const begin = (id = 'FIX-1') => expect(run([id, '--begin']).status).toBe(0);
 
+/** The analysis report and plan `--done build` needs from a Build. */
+const buildFiles = (id = 'FIX-1') => {
+  report(
+    id,
+    'requirement-analysis-report.md',
+    '# Analysis\n\n## Side issues\n\nNone\n',
+  );
+  report(id, 'requirement-imp-plan.md', '# Plan\n\nChange a.txt.\n');
+};
+
 const lock = (id = 'FIX-1') => {
   begin(id);
   expect(run([id, '--lock']).status).toBe(0);
+  buildFiles(id);
 };
+
+const currentSession = (id = 'FIX-1') => {
+  const now = state(id);
+  return now.sessions
+    .filter(s => s.phase === now.phase && s.attempt === now.attempt)
+    .at(-1) as Session;
+};
+
+/**
+ * Audits every report in the task folder but the current phase's own, as the
+ * current session, the way a Check or Close reads them before `--done`.
+ */
+const auditAll = (id = 'FIX-1') => {
+  const now = state(id);
+  const own =
+    now.phase === 'check' ? `check-${now.attempt}.md` : `${now.phase}.md`;
+  const session = sid(currentSession(id).id as string);
+  for (const name of readdirSync(join(repo, 'doc-temp', 'tasks', id))) {
+    if (REPORT_NAME.test(name) && name !== own) {
+      run([id, '--audited', name], { CLAUDE_CODE_SESSION_ID: session });
+    }
+  }
+};
+
+/** `--done <phase>`, after a Check's or Close's audits. */
+const done = (id: string, phase: string, env: Record<string, string> = {}) => {
+  if (phase === 'check' || phase === 'close') {
+    auditAll(id);
+  }
+  return run([id, '--done', phase], env);
+};
+
+const openSideIssues = (id: string) => {
+  const lines = findings(id);
+  const last = new Map(
+    lines.filter(l => l.type === 'answer').map(l => [l.id, l.value]),
+  );
+  return lines
+    .filter(l => l.type === 'record' && l.kind === 'side-issue')
+    .filter(l => !last.has(l.id) || last.get(l.id) === 'reopened')
+    .map(l => l.id as string);
+};
+
+/**
+ * close.md in Close's fixed shape: `## Side issues found` is what
+ * `--findings` prints now, with one draft per open side issue.
+ */
+const closeMd = ({
+  id = 'FIX-1',
+  decisions = 'None',
+  sweep = 'Nothing to sweep.',
+  message = 'A subject\n\nA body.',
+  messageBody,
+}: {
+  id?: string;
+  decisions?: string;
+  sweep?: string;
+  message?: string;
+  messageBody?: string;
+} = {}) => {
+  const view = run([id, '--findings']).stdout.trim();
+  const open = openSideIssues(id);
+  const drafts = open.length
+    ? open
+        .map(x => `Draft for ${x}:\n\n### FIX-? — ${x}\n\nFound by close.`)
+        .join('\n\n')
+    : 'None';
+  return [
+    `## Side issues found\n\n${view}\n`,
+    `## Drafted backlog entries\n\n${drafts}\n`,
+    '## Outside git\n\nNone\n',
+    `## Decisions taken for you\n\n${decisions}\n`,
+    `## Sweep\n\n${sweep}\n`,
+    '## Commit check\n\ncommit check: passed (node v24.19.0, 1 s)\n',
+    `## Commit message\n\n${messageBody ?? `\`\`\`\n${message}\n\`\`\``}\nRESULT: OK\n`,
+  ].join('\n');
+};
+
+const closeReport = (message = 'A subject\n\nA body.', id = 'FIX-1') =>
+  closeMd({ id, message });
 
 const toCheck = (id = 'FIX-1') => {
   lock(id);
@@ -333,16 +439,23 @@ const toCheck = (id = 'FIX-1') => {
   expect(run([id, '--done', 'build']).status).toBe(0);
 };
 
+const confirm = (id: string, recordId: string) =>
+  answer(
+    id,
+    [recordId, 'confirmed', 're-ran the case'],
+    sid(currentSession(id).id as string),
+  );
+
 const failCheck = (id: string, n: number) => {
   report(id, `check-${n}.md`, `found more\n${SECTIONS}RESULT: FIXED\n`);
-  return run([id, '--done', 'check']);
+  return done(id, 'check');
 };
 
 const toLook = (id = 'FIX-1') => {
   toCheck(id);
   expect(run([id, '--unchanged']).status).toBe(0);
   report(id, 'check-1.md', `clean\n${SECTIONS}RESULT: PASSED\n`);
-  const result = run([id, '--done', 'check']);
+  const result = done(id, 'check');
   expect(result.status).toBe(0);
   return result;
 };
@@ -355,12 +468,8 @@ const toClose = (id = 'FIX-1') => {
 
 const closeAwaiting = (decisions = 'None') => {
   toClose();
-  report(
-    'FIX-1',
-    'close.md',
-    `${CLOSE_HEAD}## Decisions taken for you\n\n${decisions}\n\n## Commit message\n\n\`\`\`\nA subject\n\`\`\`\nRESULT: OK\n`,
-  );
-  return run(['FIX-1', '--done', 'close']);
+  report('FIX-1', 'close.md', closeMd({ decisions, message: 'A subject' }));
+  return done('FIX-1', 'close');
 };
 
 const today = () => {
@@ -456,13 +565,14 @@ describe('task-next phase transitions', () => {
       answer('FIX-1', ['D1', 'fixed', 'counts from 0'], sid('a0000003')).status,
     ).toBe(0);
     report('FIX-1', 'check-2.md', `fixed it\n${SECTIONS}RESULT: FIXED\n`);
-    expect(run(['FIX-1', '--done', 'check']).stdout).toMatch(
+    expect(done('FIX-1', 'check').stdout).toMatch(
       /check #2 FIXED → check #3 started \(a0000004\)/,
     );
 
     expect(run(['FIX-1', '--unchanged']).status).toBe(0);
+    expect(confirm('FIX-1', 'D1').status).toBe(0);
     report('FIX-1', 'check-3.md', `clean\n${SECTIONS}RESULT: PASSED\n`);
-    const passed = run(['FIX-1', '--done', 'check']);
+    const passed = done('FIX-1', 'check');
 
     expect(passed.stdout).toMatch(/check #3 PASSED → close started/);
     expect(launches().at(-1)?.slice(-1)).toEqual(['/task-close FIX-1']);
@@ -499,7 +609,7 @@ describe('task-next phase transitions', () => {
     }
     expect(run(['FIX-1', '--unchanged']).status).toBe(0);
     report('FIX-1', 'check-5.md', `clean\n${SECTIONS}RESULT: PASSED\n`);
-    expect(run(['FIX-1', '--done', 'check']).status).toBe(0);
+    expect(done('FIX-1', 'check').status).toBe(0);
     record(
       'FIX-1',
       ['defect', 'off by one', '--evidence', 'a.txt:1'],
@@ -614,7 +724,7 @@ describe('task-next phase transitions', () => {
 
     expect(run(['FIX-1', '--unchanged']).status).toBe(1);
     report('FIX-1', 'check-1.md', `clean\n${SECTIONS}RESULT: PASSED\n`);
-    run(['FIX-1', '--done', 'check']);
+    done('FIX-1', 'check');
 
     expect(launches().at(-1)?.[2]).toBe('FIX-1 · check #2');
   });
@@ -623,7 +733,7 @@ describe('task-next phase transitions', () => {
     toCheck();
     report('FIX-1', 'check-1.md', `clean\n${SECTIONS}RESULT: PASSED\n`);
 
-    run(['FIX-1', '--done', 'check']);
+    done('FIX-1', 'check');
 
     expect(launches().at(-1)?.[2]).toBe('FIX-1 · check #2');
   });
@@ -658,7 +768,7 @@ describe('task-next phase transitions', () => {
     toClose();
     report('FIX-1', 'close.md', closeReport('A subject line\n\nA body.'));
 
-    const result = run(['FIX-1', '--done', 'close']);
+    const result = done('FIX-1', 'close');
 
     expect(result.stdout).toMatch(/FIX-1: awaiting commit/);
     expect(readFileSync(taskFile('FIX-1', 'commit-message.txt'), 'utf8')).toBe(
@@ -682,8 +792,8 @@ describe('task-next phase transitions', () => {
     );
 
     toClose('FIX-2');
-    report('FIX-2', 'close.md', closeReport('A subject'));
-    expect(run(['FIX-2', '--done', 'close']).stdout).toMatch(
+    report('FIX-2', 'close.md', closeReport('A subject', 'FIX-2'));
+    expect(done('FIX-2', 'close').stdout).toMatch(
       /FIX-2: awaiting commit\. Review the decisions in close\.md\./,
     );
   });
@@ -823,7 +933,7 @@ describe('task-next --begin', () => {
 
     expect(result.status).toBe(0);
     expect(result.stdout).toMatch(
-      /logged 1 side issue as unreviewed in doc-temp\/tasks\/side-issues-noted\.md: requirement-analysis-report\.md "## Side issues" held: - lint skips \.mjs \(package\.json:80\)/,
+      /logged 2 side issues as unreviewed in doc-temp\/tasks\/side-issues-noted\.md: requirement-analysis-report\.md "## Side issues" held: - lint skips \.mjs \(package\.json:80\); requirement-analysis-report\.md was never read by a later session; read it for side issues/,
     );
     expect(result.stdout).toMatch(
       /FIX-1 · archived files an earlier run left without state to doc-temp\/tasks\/_archive\/FIX-1-[\d-]+\//,
@@ -1010,9 +1120,13 @@ describe('task-next command line', () => {
   });
 
   onWindows('stops with exit 2 when no claude.exe is found', () => {
+    const gitDir = join(
+      execFileSync('where', ['git'], { encoding: 'utf8' }).split(/\r?\n/)[0],
+      '..',
+    );
     const result = run(['FIX-1', '--start'], {
       TASK_CLAUDE_BIN: '',
-      PATH: stubDir,
+      PATH: `${stubDir};${gitDir}`,
     });
 
     expect(result.status).toBe(2);
@@ -1186,7 +1300,7 @@ describe('task-next sessions, as the spikes found them', () => {
     setAgent('a0000001', { state: 'blocked', status: 'idle' });
     report('FIX-1', 'check-1.md', `found more\n${SECTIONS}RESULT: FIXED\n`);
 
-    run(['FIX-1', '--done', 'check'], {
+    done('FIX-1', 'check', {
       CLAUDE_CODE_SESSION_ID: sid('a0000001'),
     });
 
@@ -1207,7 +1321,7 @@ describe('task-next sessions, as the spikes found them', () => {
     allDone();
     report('FIX-1', 'close.md', closeReport());
 
-    const result = run(['FIX-1', '--done', 'close']);
+    const result = done('FIX-1', 'close');
 
     expect(calls()).toContainEqual(['stop', 'a0000001']);
     expect(calls()).toContainEqual(['stop', 'a0000002']);
@@ -1219,7 +1333,7 @@ describe('task-next sessions, as the spikes found them', () => {
     toClose();
     report('FIX-1', 'close.md', closeReport('A subject\nA body line.'));
 
-    const result = run(['FIX-1', '--done', 'close']);
+    const result = done('FIX-1', 'close');
 
     expect(result.stdout).toMatch(
       /FIX-1 · commit message: added the blank line after the subject/,
@@ -1233,7 +1347,7 @@ describe('task-next sessions, as the spikes found them', () => {
     toClose();
     report('FIX-1', 'close.md', closeReport('A subject\n\nA body line.'));
 
-    const result = run(['FIX-1', '--done', 'close']);
+    const result = done('FIX-1', 'close');
 
     expect(result.stdout).not.toMatch(/added the blank line/);
     expect(readFileSync(taskFile('FIX-1', 'commit-message.txt'), 'utf8')).toBe(
@@ -1256,7 +1370,7 @@ describe('task-next sessions, as the spikes found them', () => {
     allDone();
     report('FIX-1', 'check-1.md', `found more\n${SECTIONS}RESULT: FIXED\n`);
 
-    const result = run(['FIX-1', '--done', 'check'], {
+    const result = done('FIX-1', 'check', {
       STUB_STOP_FAIL: 'a0000001',
     });
 
@@ -1292,7 +1406,7 @@ describe('task-next sessions, as the spikes found them', () => {
       'The sweep found an unhandled error path.\nRESULT: BLOCKED\n',
     );
 
-    const result = run(['FIX-1', '--done', 'close']);
+    const result = done('FIX-1', 'close');
 
     expect(result.status).toBe(1);
     expect(result.stdout).toContain(
@@ -1362,7 +1476,7 @@ describe('task-next devices at the end of a task', () => {
     toClose();
     report('FIX-1', 'close.md', closeReport());
 
-    const result = run(['FIX-1', '--done', 'close']);
+    const result = done('FIX-1', 'close');
 
     expect(result.status).toBe(0);
     expect(result.stdout).toMatch(
@@ -1375,7 +1489,7 @@ describe('task-next devices at the end of a task', () => {
     toClose();
     report('FIX-1', 'close.md', closeReport());
 
-    const result = run(['FIX-1', '--done', 'close'], {
+    const result = done('FIX-1', 'close', {
       STUB_DEVICES: '12:00 emulator: still running after the kill',
       STUB_DEVICES_EXIT: '1',
     });
@@ -1413,7 +1527,7 @@ describe('task-next devices at the end of a task', () => {
     toClose();
     report('FIX-1', 'close.md', 'A late finding.\nRESULT: BLOCKED\n');
 
-    expect(run(['FIX-1', '--done', 'close']).status).toBe(1);
+    expect(done('FIX-1', 'close').status).toBe(1);
     expect(devicesCalls()).toEqual([]);
   });
 });
@@ -1584,20 +1698,7 @@ describe('task-next decision count', () => {
     report(
       'FIX-1',
       'close.md',
-      [
-        CLOSE_HEAD,
-        '## Decisions taken for you',
-        '',
-        ...rows,
-        '',
-        '## Commit message',
-        '',
-        '```',
-        'A subject',
-        '```',
-        'RESULT: OK',
-        '',
-      ].join('\n'),
+      closeMd({ decisions: rows.join('\n'), message: 'A subject' }),
     );
 
   it('counts only routine decisions', () => {
@@ -1610,7 +1711,7 @@ describe('task-next decision count', () => {
       '| check #1 | Rename it? | `routine` | keep | in scope |',
     ]);
 
-    expect(run(['FIX-1', '--done', 'close']).stdout).toMatch(
+    expect(done('FIX-1', 'close').stdout).toMatch(
       /Review the 2 decisions taken for you in close\.md\./,
     );
   });
@@ -1624,7 +1725,7 @@ describe('task-next decision count', () => {
       '| build | Which seam? | *routine* | env var | as before |',
     ]);
 
-    expect(run(['FIX-1', '--done', 'close']).stdout).toMatch(
+    expect(done('FIX-1', 'close').stdout).toMatch(
       /Review the 2 decisions taken for you \(1 plan change\) in close\.md\./,
     );
   });
@@ -1635,13 +1736,13 @@ describe('task-next decision count', () => {
       'close.md\'s "## Decisions taken for you" must hold None or one table with the header phase | question | kind | choice | why';
 
     closeWith(['- Plan change: redid the plan for X (routine)']);
-    const bullets = run(['FIX-1', '--done', 'close']);
+    const bullets = done('FIX-1', 'close');
     closeWith([
       '| phase | question | choice | why |',
       '| --- | --- | --- | --- |',
       '| build | Which seam? | env var | as before |',
     ]);
-    const header = run(['FIX-1', '--done', 'close']);
+    const header = done('FIX-1', 'close');
 
     for (const result of [bullets, header]) {
       expect(result.status).toBe(1);
@@ -1677,7 +1778,7 @@ describe('task-next report sections', () => {
       `${SECTIONS}\`\`\`\nA subject\n\`\`\`\nRESULT: OK\n`,
     );
 
-    const result = run(['FIX-1', '--done', 'close']);
+    const result = done('FIX-1', 'close');
 
     expect(result.status).toBe(1);
     expect(result.stdout).toMatch(
@@ -2052,7 +2153,7 @@ describe('task-next records', () => {
     ]) {
       expect(result.status).toBe(2);
       expect(result.stderr).toMatch(
-        /doc-temp\/tasks\/FIX-1\/findings\.jsonl line 2 is unreadable: /,
+        /doc-temp\/tasks\/FIX-1\/findings\.jsonl line 3 is unreadable: /,
       );
     }
   });
@@ -2131,8 +2232,8 @@ describe('task-next answers', () => {
   });
 
   it('refuses filed and cites for a missing heading', () => {
-    backlog(MARKED);
     begin();
+    backlog(MARKED);
     record('FIX-1', sideIssue());
 
     for (const value of ['filed', 'cites']) {
@@ -2237,7 +2338,7 @@ describe('task-next answers', () => {
     const earlier = fixed('a0000001');
     expect(run(['FIX-1', '--unchanged']).status).toBe(0);
     report('FIX-1', 'check-2.md', `clean\n${SECTIONS}RESULT: PASSED\n`);
-    expect(run(['FIX-1', '--done', 'check']).status).toBe(0);
+    expect(done('FIX-1', 'check').status).toBe(0);
     const look = fixed('a0000003');
     report('FIX-1', 'look.md', `looked\n${LOOK_SECTIONS}RESULT: OK\n`);
     expect(run(['FIX-1', '--done', 'look']).status).toBe(0);
@@ -2403,10 +2504,10 @@ describe('task-next continuing a stopped phase', () => {
       'check-1.md',
       'found more\n## Side issues\n\n- x is stale\n\n## Outside git\n\nNone\n\nRESULT: FIXED\n',
     );
-    expect(run(['FIX-1', '--done', 'check']).status).toBe(1);
+    expect(done('FIX-1', 'check').status).toBe(1);
 
     report('FIX-1', 'check-1.md', `found more\n${SECTIONS}RESULT: FIXED\n`);
-    const resumed = run(['FIX-1', '--done', 'check']);
+    const resumed = done('FIX-1', 'check');
 
     expect(resumed.status).toBe(0);
     expect(resumed.stdout).toMatch(/check #1 FIXED → check #2 started/);
@@ -2418,7 +2519,7 @@ describe('task-next continuing a stopped phase', () => {
     report('FIX-1', 'check-2.md', `found more\n${SECTIONS}RESULT: FIXED\n`);
     const before = launches().length;
 
-    const result = run(['FIX-1', '--done', 'check'], {
+    const result = done('FIX-1', 'check', {
       CLAUDE_CODE_SESSION_ID: sid('a0000001'),
     });
 
@@ -2438,7 +2539,7 @@ describe('task-next continuing a stopped phase', () => {
       `stuck\n${SECTIONS}the emulator did not boot\nRESULT: BLOCKED\n`,
     );
 
-    expect(run(['FIX-1', '--done', 'check']).stdout).toContain(
+    expect(done('FIX-1', 'check').stdout).toContain(
       'check #1 blocked: the emulator did not boot. Continue: fix check-1.md and run node scripts/task-next.mjs FIX-1 --done check again in that session (claude attach a0000001), or start a new one with node scripts/task-next.mjs FIX-1 --from check',
     );
   });
@@ -2451,7 +2552,7 @@ describe('task-next defects', () => {
     expect(run(['FIX-1', '--unchanged']).status).toBe(0);
     report('FIX-1', 'check-1.md', `clean\n${SECTIONS}RESULT: PASSED\n`);
 
-    const stopped = run(['FIX-1', '--done', 'check']);
+    const stopped = done('FIX-1', 'check');
 
     expect(stopped.status).toBe(1);
     expect(stopped.stdout).toContain(
@@ -2463,7 +2564,7 @@ describe('task-next defects', () => {
       answer('FIX-1', ['D1', 'not-a-defect', 'yours: keep it'], sid('a0000001'))
         .status,
     ).toBe(0);
-    const passed = run(['FIX-1', '--done', 'check']);
+    const passed = done('FIX-1', 'check');
 
     expect(passed.stdout).toMatch(/check #1 PASSED → look started/);
     expect(state('FIX-1').verifiedHash).toMatch(/^[0-9a-f]{64}$/);
@@ -2474,13 +2575,13 @@ describe('task-next defects', () => {
     record('FIX-1', ['defect', 'off by one', '--evidence', 'a.txt:1'], OWNER);
     expect(run(['FIX-1', '--unchanged']).status).toBe(0);
     report('FIX-1', 'check-1.md', `clean\n${SECTIONS}RESULT: PASSED\n`);
-    expect(run(['FIX-1', '--done', 'check']).status).toBe(1);
+    expect(done('FIX-1', 'check').status).toBe(1);
     writeFileSync(join(repo, 'a.txt'), 'counts from 0\n');
 
     expect(
       answer('FIX-1', ['D1', 'fixed', 'counts from 0'], sid('a0000001')).status,
     ).toBe(0);
-    const result = run(['FIX-1', '--done', 'check']);
+    const result = done('FIX-1', 'check');
 
     expect(result.stdout).toMatch(/check #1 FIXED → check #2 started/);
   });
@@ -2490,7 +2591,7 @@ describe('task-next defects', () => {
     record('FIX-1', ['defect', 'off by one', '--evidence', 'a.txt:1'], OWNER);
     report('FIX-1', 'close.md', closeReport());
 
-    const result = run(['FIX-1', '--done', 'close']);
+    const result = done('FIX-1', 'close');
 
     expect(result.status).toBe(1);
     expect(result.stdout).toContain(
@@ -2529,7 +2630,7 @@ describe('task-next --from guards', () => {
     toClose();
     writeFileSync(join(repo, 'a.txt'), 'swept\n');
     report('FIX-1', 'close.md', 'A late finding.\nRESULT: BLOCKED\n');
-    expect(run(['FIX-1', '--done', 'close']).status).toBe(1);
+    expect(done('FIX-1', 'close').status).toBe(1);
     writeFileSync(join(repo, 'a.txt'), 'edited after the stop\n');
 
     const refused = run(['FIX-1', '--from', 'close']);
@@ -2548,7 +2649,7 @@ describe('task-next --from guards', () => {
     toClose();
     report('FIX-1', 'close.md', 'A late finding.\nRESULT: BLOCKED\n');
     writeFileSync(join(repo, 'a.txt'), 'swept\n');
-    expect(run(['FIX-1', '--done', 'close']).status).toBe(1);
+    expect(done('FIX-1', 'close').status).toBe(1);
     writeFileSync(join(repo, 'a.txt'), 'v1\n');
 
     expect(run(['FIX-1', '--from', 'close']).status).toBe(0);
@@ -2557,7 +2658,7 @@ describe('task-next --from guards', () => {
   it('--from close refuses while a defect is open', () => {
     toClose();
     report('FIX-1', 'close.md', 'A late finding.\nRESULT: BLOCKED\n');
-    expect(run(['FIX-1', '--done', 'close']).status).toBe(1);
+    expect(done('FIX-1', 'close').status).toBe(1);
     record('FIX-1', ['defect', 'off by one', '--evidence', 'a.txt:1'], OWNER);
 
     const result = run(['FIX-1', '--from', 'close']);
@@ -2575,7 +2676,7 @@ describe('task-next --from guards', () => {
       'check-1.md',
       'stuck\n## Side issues\n\n- x is stale\n\n## Outside git\n\nNone\n\nthe emulator did not boot\nRESULT: BLOCKED\n',
     );
-    expect(run(['FIX-1', '--done', 'check']).status).toBe(1);
+    expect(done('FIX-1', 'check').status).toBe(1);
     const before = launches().length;
 
     const result = run(['FIX-1', '--from', 'check']);
@@ -2647,7 +2748,7 @@ describe('task-next ending a run', () => {
 
     expect(first.status).toBe(1);
     expect(first.stdout).toMatch(
-      /logged 1 side issue as unreviewed in doc-temp\/tasks\/side-issues-noted\.md: x is stale \(S1\)/,
+      /logged 4 side issues as unreviewed in doc-temp\/tasks\/side-issues-noted\.md: x is stale \(S1\); /,
     );
     expect(second.status).toBe(0);
     expect(second.stdout).not.toMatch(/logged/);
@@ -2810,7 +2911,7 @@ describe('task-next ending a run', () => {
 
     expect(result.status).toBe(0);
     expect(result.stdout).toMatch(
-      /logged 1 side issue as unreviewed in doc-temp\/tasks\/side-issues-noted\.md: x is stale \(S1\)/,
+      /logged 4 side issues as unreviewed in doc-temp\/tasks\/side-issues-noted\.md: x is stale \(S1\); /,
     );
     expect(noted()).toContain(
       '| FIX-1 | build | unreviewed | x is stale (S1) | x.ts:1 |',
@@ -2923,36 +3024,29 @@ describe('task-next awaiting-commit summary', () => {
     report(
       'FIX-1',
       'close.md',
-      [
-        CLOSE_HEAD,
-        '## Decisions taken for you',
-        '',
-        '| phase | question | kind | choice | why |',
-        '| --- | --- | --- | --- | --- |',
-        '| check #1 | Plan change: split the parser? | routine | split | in scope |',
-        '| build | Which seam? | routine | `a \\| b` | as before |',
-        '| build | Add a changelog entry? | changelog entries | yours: no | tooling |',
-        '',
-        '## Commit message',
-        '',
-        '```',
-        'A subject',
-        '```',
-        'RESULT: OK',
-        '',
-      ].join('\n'),
+      closeMd({
+        decisions: [
+          '| phase | question | kind | choice | why |',
+          '| --- | --- | --- | --- | --- |',
+          '| check #1 | Plan change: split the parser? | routine | split | in scope |',
+          '| build | Which seam? | routine | `a \\| b` | as before |',
+          '| build | Add a changelog entry? | changelog entries | yours: no | tooling |',
+        ].join('\n'),
+        message: 'A subject',
+      }),
     );
 
-    const result = run(['FIX-1', '--done', 'close']);
+    const result = done('FIX-1', 'close');
 
     expect(result.stdout).toMatch(
-      /Review the 2 decisions taken for you \(1 plan change\) in close\.md\. 2 side issues found \(1 new\); Close asks you where to record the new ones\. 1 change outside git listed in close\.md\. Devices: /,
+      /Review the 2 decisions taken for you \(1 plan change\) in close\.md\. 3 side issues found \(1 new\); Close asks you where to record the new ones\. 1 fixed and confirmed in this run\. 1 change outside git listed in close\.md\. Devices: /,
     );
     expect(state('FIX-1').summary).toEqual({
       decisions: 2,
       planChanges: 1,
-      sideIssues: 2,
+      sideIssues: 3,
       newSideIssues: 1,
+      fixedSideIssues: 1,
       outsideGit: 1,
     });
   });
@@ -2971,7 +3065,7 @@ describe('task-next awaiting-commit summary', () => {
     answer('FIX-1', ['S2', 'noted']);
     report('FIX-1', 'close.md', closeReport('A subject'));
 
-    expect(run(['FIX-1', '--done', 'close']).stdout).toMatch(
+    expect(done('FIX-1', 'close').stdout).toMatch(
       /2 side issues found, none new\. Devices: /,
     );
   });
@@ -3088,7 +3182,7 @@ describe('task-next --discard', () => {
     toClose();
     record('FIX-1', sideIssue());
     report('FIX-1', 'close.md', closeReport());
-    expect(run(['FIX-1', '--done', 'close']).status).toBe(0);
+    expect(done('FIX-1', 'close').status).toBe(0);
     writeFileSync(join(repo, 'a.txt'), 'not reverted\n');
 
     const result = run(['FIX-1', '--discard']);
@@ -3174,6 +3268,9 @@ describe('task-next --discard', () => {
 
   it('checks only the working tree for a run with no starting commit', () => {
     expect(run(['FIX-1', '--start']).status).toBe(0);
+    const older: Baseline & { beginHead?: string } = { ...baseline() };
+    delete older.beginHead;
+    patchState('FIX-1', { baseline: older });
 
     const result = run(['FIX-1', '--discard']);
 
@@ -3196,11 +3293,12 @@ describe('task-next --discard', () => {
     const result = run(['FIX-1', '--discard']);
 
     expect(result.stdout).toMatch(
-      /logged 1 side issue as unreviewed in doc-temp\/tasks\/side-issues-noted\.md: y leaks \(S2\)/,
+      /logged 4 side issues as unreviewed in doc-temp\/tasks\/side-issues-noted\.md: y leaks \(S2\); /,
     );
     expect(noted()).toMatch(
-      /^# Noted side issues\n\n.+\n\n\| date \| task \| phase \| status \| side issue \| evidence \|\n\| --- \| --- \| --- \| --- \| --- \| --- \|\n\| [\d-]+ \| FIX-1 \| check #1 \| unreviewed \| y leaks \(S2\) \| y\.ts:9 \|\n$/,
+      /^# Noted side issues\n\n.+\n\n\| date \| task \| phase \| status \| side issue \| evidence \|\n\| --- \| --- \| --- \| --- \| --- \| --- \|\n\| [\d-]+ \| FIX-1 \| check #1 \| unreviewed \| y leaks \(S2\) \| y\.ts:9 \|\n/,
     );
+    expect(noted()).not.toContain('x is stale');
   });
 
   it('leaves regenerated build outputs out of the new ignored paths', () => {
@@ -3243,7 +3341,7 @@ describe('task-next --clean', () => {
     toClose();
     record('FIX-1', sideIssue());
     report('FIX-1', 'close.md', closeReport());
-    expect(run(['FIX-1', '--done', 'close']).status).toBe(0);
+    expect(done('FIX-1', 'close').status).toBe(0);
 
     const result = run(['FIX-1', '--clean', '--force']);
 
@@ -3324,7 +3422,7 @@ describe('task-next restarting a finished run', () => {
   it('refuses --lock over a run past build, naming how to continue or end it', () => {
     toClose();
     report('FIX-1', 'close.md', closeReport('A subject'));
-    expect(run(['FIX-1', '--done', 'close']).status).toBe(0);
+    expect(done('FIX-1', 'close').status).toBe(0);
 
     const awaiting = run(['FIX-1', '--lock']);
 
@@ -3378,10 +3476,13 @@ describe('task-next commit message', () => {
     report(
       'FIX-1',
       'close.md',
-      `${CLOSE_SECTIONS}## Sweep\n\n\`\`\`\nnot the message\n\`\`\`\n\n## Commit message\n\n\`\`\`\nThe subject\n\nThe body.\n\`\`\`\nRESULT: OK\n`,
+      closeMd({
+        sweep: '```\nnot the message\n```',
+        message: 'The subject\n\nThe body.',
+      }),
     );
 
-    expect(run(['FIX-1', '--done', 'close']).status).toBe(0);
+    expect(done('FIX-1', 'close').status).toBe(0);
 
     expect(readFileSync(taskFile('FIX-1', 'commit-message.txt'), 'utf8')).toBe(
       'The subject\n\nThe body.\n',
@@ -3393,10 +3494,10 @@ describe('task-next commit message', () => {
     report(
       'FIX-1',
       'close.md',
-      '## 1. Side issues found\n\nNone\n\n## 3. Outside git\n\nNone\n\n## 4. Decisions taken for you\n\nNone\n\n## 5. Commit check\n\n```\ncommit check: passed\n```\n\n## 6. Commit message\n\n```\nThe subject\n\nThe body.\n```\nRESULT: OK\n',
+      '## 1. Side issues found\n\nFIX-1 · no records\n\n## 2. Drafted backlog entries\n\nNone\n\n## 3. Outside git\n\nNone\n\n## 4. Decisions taken for you\n\nNone\n\n## 5. Sweep\n\nNothing to sweep.\n\n## 6. Commit check\n\ncommit check: passed (node v24.19.0, 1 s)\n\n## 7. Commit message\n\n```\nThe subject\n\nThe body.\n```\nRESULT: OK\n',
     );
 
-    expect(run(['FIX-1', '--done', 'close']).status).toBe(0);
+    expect(done('FIX-1', 'close').status).toBe(0);
 
     expect(readFileSync(taskFile('FIX-1', 'commit-message.txt'), 'utf8')).toBe(
       'The subject\n\nThe body.\n',
@@ -3408,15 +3509,1104 @@ describe('task-next commit message', () => {
     report(
       'FIX-1',
       'close.md',
-      `${CLOSE_SECTIONS}## Sweep\n\n\`\`\`\nnot the message\n\`\`\`\n\n## Commit message\n\nA subject without a fence\n\nRESULT: OK\n`,
+      closeMd({
+        sweep: '```\nnot the message\n```',
+        messageBody: 'A subject without a fence\n',
+      }),
     );
 
-    const result = run(['FIX-1', '--done', 'close']);
+    const result = done('FIX-1', 'close');
 
     expect(result.status).toBe(1);
     expect(result.stdout).toContain(
       `close.md's "## Commit message" must hold one fenced block`,
     );
     expect(existsSync(taskFile('FIX-1', 'commit-message.txt'))).toBe(false);
+  });
+});
+
+const asSession = (shortId: string) => ({
+  CLAUDE_CODE_SESSION_ID: sid(shortId),
+});
+
+const sha = (id: string, name: string) =>
+  createHash('sha256')
+    .update(readFileSync(taskFile(id, name)))
+    .digest('hex');
+
+describe('task-next audits', () => {
+  it('records an audit with the file hash, refusing a non-report and its own report, and writing nothing for a repeat', () => {
+    toCheck();
+
+    const first = run(
+      ['FIX-1', '--audited', 'build.md'],
+      asSession('a0000001'),
+    );
+    const again = run(
+      ['FIX-1', '--audited', 'build.md'],
+      asSession('a0000001'),
+    );
+    report('FIX-1', 'check-1.md', `found more\n${SECTIONS}RESULT: FIXED\n`);
+    const own = run(
+      ['FIX-1', '--audited', 'check-1.md'],
+      asSession('a0000001'),
+    );
+    const other = run(
+      ['FIX-1', '--audited', 'state.json'],
+      asSession('a0000001'),
+    );
+
+    expect(first.stdout).toMatch(
+      /FIX-1 · audited build\.md \(check #1, [0-9a-f]{8}\)/,
+    );
+    expect(again.stdout).toMatch(
+      /FIX-1 · already audited build\.md as it stands/,
+    );
+    expect(own.status).toBe(1);
+    expect(own.stdout).toContain(
+      "FIX-1 · check-1.md is check #1's own report; a later session audits it; nothing recorded",
+    );
+    expect(other.status).toBe(1);
+    expect(other.stdout).toContain(
+      "FIX-1 · state.json isn't a report in doc-temp/tasks/FIX-1/; nothing recorded",
+    );
+    expect(findings().filter(line => line.type === 'audit')).toEqual([
+      expect.objectContaining({
+        file: 'build.md',
+        sha256: sha('FIX-1', 'build.md'),
+        phase: 'check',
+        attempt: 1,
+        by: 'session',
+      }),
+    ]);
+  });
+
+  it('stops check #1 until it audits the analysis report, the plan and build.md', () => {
+    toCheck();
+    expect(run(['FIX-1', '--unchanged']).status).toBe(0);
+    report('FIX-1', 'check-1.md', `clean\n${SECTIONS}RESULT: PASSED\n`);
+    run(['FIX-1', '--audited', 'build.md'], asSession('a0000001'));
+
+    const stopped = run(['FIX-1', '--done', 'check']);
+
+    expect(stopped.status).toBe(1);
+    for (const file of [
+      'requirement-analysis-report.md',
+      'requirement-imp-plan.md',
+    ]) {
+      expect(stopped.stdout).toContain(
+        `${file} hasn't been read by check #1: read it for side issues, record each with node scripts/task-next.mjs FIX-1 --record side-issue …, then run node scripts/task-next.mjs FIX-1 --audited ${file}`,
+      );
+    }
+    expect(stopped.stdout).not.toContain("build.md hasn't been read");
+    expect(done('FIX-1', 'check').stdout).toMatch(
+      /check #1 PASSED → look started/,
+    );
+  });
+
+  it("stops a later Check until it audits the previous Check's report", () => {
+    toCheck();
+    expect(failCheck('FIX-1', 1).status).toBe(0);
+    report('FIX-1', 'check-2.md', `found more\n${SECTIONS}RESULT: FIXED\n`);
+
+    const stopped = run(['FIX-1', '--done', 'check']);
+
+    expect(stopped.status).toBe(1);
+    expect(stopped.stdout).toContain("check-1.md hasn't been read by check #2");
+    expect(stopped.stdout).not.toContain("build.md hasn't been read");
+  });
+
+  it('stops when build.md changes after check #1 audited it', () => {
+    toCheck();
+    auditAll();
+    writeFileSync(
+      taskFile('FIX-1', 'build.md'),
+      `${readFileSync(taskFile('FIX-1', 'build.md'), 'utf8')}\n# Notes\n\nx is stale (x.ts:1)\n`,
+    );
+    report('FIX-1', 'check-1.md', `found more\n${SECTIONS}RESULT: FIXED\n`);
+
+    const stopped = run(['FIX-1', '--done', 'check']);
+
+    expect(stopped.status).toBe(1);
+    expect(stopped.stdout).toContain(
+      'build.md changed after check #1 audited it: read it again, then run node scripts/task-next.mjs FIX-1 --audited build.md',
+    );
+  });
+
+  it('stops Close until it audits the look and the last Check, and names a report no later session read', () => {
+    toClose();
+    report('FIX-1', 'close.md', closeReport());
+
+    const unaudited = run(['FIX-1', '--done', 'close']);
+    report(
+      'FIX-1',
+      'requirement-imp-plan.md',
+      '# Plan\n\nChanged after check #1 read it.\n',
+    );
+    for (const file of ['look.md', 'check-1.md']) {
+      run(['FIX-1', '--audited', file], asSession('a0000003'));
+    }
+    const unread = run(['FIX-1', '--done', 'close']);
+    run(
+      ['FIX-1', '--audited', 'requirement-imp-plan.md'],
+      asSession('a0000003'),
+    );
+    const awaiting = run(['FIX-1', '--done', 'close']);
+
+    expect(unaudited.status).toBe(1);
+    expect(unaudited.stdout).toContain("look.md hasn't been read by close");
+    expect(unaudited.stdout).toContain("check-1.md hasn't been read by close");
+    expect(unread.stdout).toContain(
+      'requirement-imp-plan.md was never read by a later session: read it, then run node scripts/task-next.mjs FIX-1 --audited requirement-imp-plan.md',
+    );
+    expect(unread.stdout).not.toContain("look.md hasn't been read");
+    expect(awaiting.stdout).toMatch(/FIX-1: awaiting commit/);
+  });
+
+  it("counts Close's audit of look.md for look-1.md once --from look renames it", () => {
+    toClose();
+    auditAll();
+    report('FIX-1', 'close.md', 'A late finding.\nRESULT: BLOCKED\n');
+    expect(run(['FIX-1', '--done', 'close']).status).toBe(1);
+    expect(run(['FIX-1', '--from', 'look']).status).toBe(0);
+    expect(existsSync(taskFile('FIX-1', 'look-1.md'))).toBe(true);
+
+    expect(run(['FIX-1', '--discard']).status).toBe(0);
+
+    expect(noted()).not.toContain('look-1.md was never read');
+    expect(noted()).toContain('close.md was never read by a later session');
+  });
+
+  it("adds missing audits to a BLOCKED report's reason", () => {
+    toCheck();
+    report(
+      'FIX-1',
+      'check-1.md',
+      `stuck\n${SECTIONS}the emulator did not boot\nRESULT: BLOCKED\n`,
+    );
+
+    expect(run(['FIX-1', '--done', 'check']).stdout).toContain(
+      "check #1 blocked: the emulator did not boot; also requirement-analysis-report.md hasn't been read by check #1",
+    );
+  });
+});
+
+describe('task-next task folder files', () => {
+  it("stops --done build on a file the workflow doesn't read, letter case included", () => {
+    lock();
+    report('FIX-1', 'build.md', `built\n${SECTIONS}RESULT: OK\n`);
+    report('FIX-1', 'notes.txt', 'x is stale\n');
+
+    const extra = run(['FIX-1', '--done', 'build']);
+    rmSync(taskFile('FIX-1', 'notes.txt'));
+    rmSync(taskFile('FIX-1', 'requirement-analysis-report.md'));
+    report(
+      'FIX-1',
+      'Requirement-Analysis-Report.md',
+      '# Analysis\n\n## Side issues\n\nNone\n',
+    );
+    const cased = run(['FIX-1', '--done', 'build']);
+
+    expect(extra.status).toBe(1);
+    expect(extra.stdout).toContain(
+      "doc-temp/tasks/FIX-1/notes.txt isn't a file this workflow reads: put what it holds in build.md and delete it",
+    );
+    expect(cased.status).toBe(1);
+    expect(cased.stdout).toContain(
+      "doc-temp/tasks/FIX-1/Requirement-Analysis-Report.md isn't a file this workflow reads",
+    );
+    expect(cased.stdout).toContain(
+      'no requirement-analysis-report.md in doc-temp/tasks/FIX-1/: the Build saves its analysis report under that name',
+    );
+  });
+
+  it.each([
+    ['', 'requirement-analysis-report.md', 'requirement-imp-plan.md'],
+    ['--diagnose', 'diagnosis-report.md', 'diagnosis-imp-plan.md'],
+  ])(
+    'stops --done build %s without the analysis report or the plan',
+    (flag, analysis, plan) => {
+      expect(run(['FIX-1', '--begin', ...(flag ? [flag] : [])]).status).toBe(0);
+      expect(run(['FIX-1', '--lock']).status).toBe(0);
+      report('FIX-1', 'build.md', `built\n${SECTIONS}RESULT: OK\n`);
+
+      const result = run(['FIX-1', '--done', 'build']);
+
+      expect(result.status).toBe(1);
+      expect(result.stdout).toContain(
+        `no ${analysis} in doc-temp/tasks/FIX-1/: the Build saves its analysis report under that name`,
+      );
+      expect(result.stdout).toContain(
+        `no ${plan} in doc-temp/tasks/FIX-1/: the Build saves its plan under that name`,
+      );
+    },
+  );
+
+  it('refuses --from while an unknown file is in the folder', () => {
+    toCheck();
+    setAgent('a0000001', { state: 'blocked', status: 'idle' });
+    report('FIX-1', 'check-1-retry.md', 'x is stale\n');
+
+    const result = run(['FIX-1', '--from', 'check']);
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain(
+      "doc-temp/tasks/FIX-1/check-1-retry.md isn't a file this workflow reads: put what it holds in a report and delete it; fix the report, then run the same command again, or, if that session is gone, record its items yourself with --record, then write Recorded",
+    );
+  });
+});
+
+describe("task-next close.md's shape", () => {
+  it('stops Close on a heading outside its shape, or on its sections out of order', () => {
+    toClose();
+    report(
+      'FIX-1',
+      'close.md',
+      closeReport().replace('## Sweep', '## Notes\n\nextra\n\n## Sweep'),
+    );
+    const extra = done('FIX-1', 'close');
+    report(
+      'FIX-1',
+      'close.md',
+      closeReport()
+        .replace('## Outside git\n\nNone\n\n', '')
+        .replace(
+          '## Commit message',
+          '## Outside git\n\nNone\n\n## Commit message',
+        ),
+    );
+    const order = done('FIX-1', 'close');
+
+    expect(extra.status).toBe(1);
+    expect(extra.stdout).toContain(
+      `close.md's headings must be exactly ## Side issues found, ## Drafted backlog entries, ## Outside git, ## Decisions taken for you, ## Sweep, ## Commit check, ## Commit message, in that order: "## Notes" where "## Sweep" belongs`,
+    );
+    expect(order.stdout).toContain(
+      'in that order: "## Decisions taken for you" where "## Outside git" belongs',
+    );
+  });
+
+  it('stops Close when Side issues found differs from what --findings prints, and accepts the output fenced', () => {
+    toClose();
+    const stale = closeReport();
+    record('FIX-1', sideIssue());
+    answer('FIX-1', ['S1', 'noted']);
+    report('FIX-1', 'close.md', stale);
+
+    const stopped = done('FIX-1', 'close');
+    const view = run(['FIX-1', '--findings']).stdout.trim();
+    report(
+      'FIX-1',
+      'close.md',
+      closeReport().replace(view, `\`\`\`text\n${view}\n\`\`\``),
+    );
+    const fenced = done('FIX-1', 'close');
+
+    expect(stopped.status).toBe(1);
+    expect(stopped.stdout).toContain(
+      `close.md's "## Side issues found" isn't what --findings prints now: record any side issue it adds with node scripts/task-next.mjs FIX-1 --record side-issue …, then paste --findings' output again`,
+    );
+    expect(fenced.stdout).toMatch(/FIX-1: awaiting commit/);
+  });
+
+  it('stops Close on a draft for anything but an open side issue, and on an open side issue with no draft', () => {
+    toClose();
+    record('FIX-1', sideIssue());
+    report(
+      'FIX-1',
+      'close.md',
+      closeReport().replace('Draft for S1:', 'Draft for S9:'),
+    );
+
+    const result = done('FIX-1', 'close');
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain(
+      "close.md drafts an entry for S9, which isn't an unanswered side issue",
+    );
+    expect(result.stdout).toContain('close.md has no draft for S1');
+  });
+
+  it("stops Close on an empty Sweep and a Commit check that isn't the check's line", () => {
+    toClose();
+    report(
+      'FIX-1',
+      'close.md',
+      closeMd({ sweep: '' }).replace(
+        'commit check: passed (node v24.19.0, 1 s)',
+        'commit check: the hook failed (exit 1)',
+      ),
+    );
+
+    const result = done('FIX-1', 'close');
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain(`close.md's "## Sweep" is empty`);
+    expect(result.stdout).toContain(
+      `close.md's "## Commit check" must hold the commit check's one line`,
+    );
+  });
+
+  it('stops on a heading that reads like a side-issues section, in any report', () => {
+    lock();
+    report(
+      'FIX-1',
+      'build.md',
+      `built\n${SECTIONS}## Side issues outside the plan\n\n- x is stale\n\nRESULT: OK\n`,
+    );
+    const build = run(['FIX-1', '--done', 'build']);
+    report('FIX-1', 'build.md', `built\n${SECTIONS}RESULT: OK\n`);
+    report(
+      'FIX-1',
+      'requirement-imp-plan.md',
+      '# Plan\n\n### Side issue found while planning\n\nx\n',
+    );
+    const plan = run(['FIX-1', '--done', 'build']);
+
+    expect(build.stdout).toContain(
+      'build.md has a heading "## Side issues outside the plan" that reads like a side-issues section: record its items with node scripts/task-next.mjs FIX-1 --record side-issue …, then remove the heading',
+    );
+    expect(plan.stdout).toContain(
+      'requirement-imp-plan.md has a heading "### Side issue found while planning"',
+    );
+  });
+
+  it("stops Close when an earlier report's Recorded has no record behind it", () => {
+    toClose();
+    report(
+      'FIX-1',
+      'check-1.md',
+      'clean\n## Side issues\n\nRecorded\n\n## Outside git\n\nNone\n\nRESULT: PASSED\n',
+    );
+    report('FIX-1', 'close.md', closeReport());
+
+    const result = done('FIX-1', 'close');
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain(
+      `check-1.md's "## Side issues" says Recorded, but check #1 recorded no side issue`,
+    );
+  });
+});
+
+describe('task-next unread reports at the end of a run', () => {
+  const holdArchive = () => {
+    const archive = join(repo, 'doc-temp', 'tasks', '_archive');
+    mkdirSync(archive, { recursive: true });
+    chmodSync(archive, 0o555);
+    const held = openSync(taskFile('FIX-1', 'build.md'), 'r');
+    return () => {
+      closeSync(held);
+      chmodSync(archive, 0o755);
+    };
+  };
+
+  it('logs a report no later session read as unreviewed, once', () => {
+    toCheck();
+    const release = holdArchive();
+
+    const first = run(['FIX-1', '--discard']);
+    release();
+    const second = run(['FIX-1', '--discard']);
+
+    expect(first.stdout).toContain(
+      'build.md was never read by a later session; read it for side issues',
+    );
+    expect(second.status).toBe(0);
+    expect(noted()).toContain(
+      '| FIX-1 | build | unreviewed | build.md was never read by a later session; read it for side issues | build.md, archived with the run |',
+    );
+    expect(noted().match(/build\.md was never read/g)).toHaveLength(1);
+  });
+
+  it('logs an unknown file as unreviewed', () => {
+    toCheck();
+    report('FIX-1', 'notes.txt', 'x is stale\n');
+
+    expect(run(['FIX-1', '--discard']).status).toBe(0);
+
+    expect(noted()).toContain(
+      "| FIX-1 | — | unreviewed | notes.txt isn't a file this workflow reads; read it for side issues | notes.txt, archived with the run |",
+    );
+  });
+
+  it('leaves close.md out once the run reached awaiting commit, and logs it otherwise', () => {
+    expect(closeAwaiting().status).toBe(0);
+    expect(run(['FIX-1', '--clean']).status).toBe(0);
+    const afterCommit = existsSync(notedPath()) ? noted() : '';
+    toClose('FIX-2');
+    report('FIX-2', 'close.md', 'A late finding.\nRESULT: BLOCKED\n');
+    expect(done('FIX-2', 'close').status).toBe(1);
+
+    expect(run(['FIX-2', '--discard']).status).toBe(0);
+
+    expect(afterCommit).not.toContain('close.md was never read');
+    expect(noted()).toContain(
+      '| FIX-2 | close | unreviewed | close.md was never read by a later session',
+    );
+  });
+
+  it('logs a missing records file and every report as unread, then archives', () => {
+    toCheck();
+    rmSync(taskFile('FIX-1', 'findings.jsonl'));
+
+    const refused = record('FIX-1', sideIssue());
+    const result = run(['FIX-1', '--discard']);
+
+    expect(refused.status).toBe(2);
+    expect(refused.stderr).toContain(
+      "doc-temp/tasks/FIX-1/findings.jsonl is missing; this run's records are lost.",
+    );
+    expect(result.status).toBe(0);
+    expect(noted()).toContain(
+      'findings.jsonl was missing when the run ended; read the archived reports for side issues',
+    );
+    expect(noted()).toContain('build.md was never read by a later session');
+    expect(existsSync(join(repo, 'doc-temp', 'tasks', 'FIX-1'))).toBe(false);
+  });
+
+  it("prints each session's blocked reason when the run ends", () => {
+    toCheck();
+    report(
+      'FIX-1',
+      'check-1.md',
+      `stuck\n${SECTIONS}x is stale (x.ts:1)\nRESULT: BLOCKED\n`,
+    );
+    expect(done('FIX-1', 'check').status).toBe(1);
+
+    expect(run(['FIX-1', '--discard']).stdout).toContain(
+      'FIX-1 · check #1 blocked: x is stale (x.ts:1)',
+    );
+  });
+
+  it("prints an abandoned folder's outside-git records and open defects at --begin", () => {
+    begin();
+    record('FIX-1', [
+      'outside-git',
+      'pushed test.csv',
+      '--undo',
+      'adb shell rm /sdcard/test.csv',
+    ]);
+    record('FIX-1', ['defect', 'off by one', '--evidence', 'a.txt:1']);
+    rmSync(taskFile('FIX-1', 'state.json'));
+
+    const result = run(['FIX-1', '--begin']);
+
+    expect(result.stdout).toContain(
+      'FIX-1 · build: pushed test.csv (undo: adb shell rm /sdcard/test.csv)',
+    );
+    expect(result.stdout).toContain(
+      'FIX-1 · open in-task defect D1 (build): off by one',
+    );
+  });
+});
+
+describe('task-next confirming fixes', () => {
+  const fixInCheckOne = () => {
+    toCheck();
+    record('FIX-1', sideIssue());
+    writeFileSync(join(repo, 'a.txt'), 'fixed\n');
+    expect(
+      answer('FIX-1', ['S1', 'fixed', 'x reads fresh'], sid('a0000001')).status,
+    ).toBe(0);
+    expect(failCheck('FIX-1', 1).status).toBe(0);
+  };
+
+  it('stops a PASSED Check while a fix is unconfirmed, and passes once it confirms the fix', () => {
+    fixInCheckOne();
+    expect(run(['FIX-1', '--unchanged']).status).toBe(0);
+    report('FIX-1', 'check-2.md', `clean\n${SECTIONS}RESULT: PASSED\n`);
+
+    const stopped = done('FIX-1', 'check');
+    expect(confirm('FIX-1', 'S1').status).toBe(0);
+    const passed = done('FIX-1', 'check');
+
+    expect(stopped.status).toBe(1);
+    expect(stopped.stdout).toContain(
+      'check #2 passed with S1 fixed by check #1 and not confirmed: check each fix and answer confirmed "<how you verified it>", or reopened "<what is still wrong>" and fix it',
+    );
+    expect(passed.stdout).toMatch(/check #2 PASSED → look started/);
+  });
+
+  it('takes confirmed and reopened only from a later Check or you, never from the Check that fixed it', () => {
+    toCheck();
+    record('FIX-1', sideIssue());
+    writeFileSync(join(repo, 'a.txt'), 'fixed\n');
+    answer('FIX-1', ['S1', 'fixed', 'x reads fresh'], sid('a0000001'));
+
+    const fixer = answer(
+      'FIX-1',
+      ['S1', 'confirmed', 'looks fine'],
+      sid('a0000001'),
+    );
+    const build = answer(
+      'FIX-1',
+      ['S1', 'confirmed', 'looks fine'],
+      'typed-session',
+    );
+    expect(failCheck('FIX-1', 1).status).toBe(0);
+    const later = answer(
+      'FIX-1',
+      ['S1', 'reopened', 'still stale'],
+      sid('a0000002'),
+    );
+    const notFixed = answer('FIX-1', ['S1', 'confirmed', 'x']);
+
+    expect(fixer.stdout).toContain(
+      'FIX-1 · S1: S1 was fixed by this Check: the next Check confirms it; nothing recorded',
+    );
+    expect(build.stdout).toContain(
+      'FIX-1 · S1: only a later Check or you can answer confirmed; nothing recorded',
+    );
+    expect(later.status).toBe(0);
+    expect(notFixed.stdout).toContain(
+      "FIX-1 · S1: S1 isn't answered fixed; nothing recorded",
+    );
+  });
+
+  it('counts a reopened record as open', () => {
+    fixInCheckOne();
+
+    expect(
+      answer('FIX-1', ['S1', 'reopened', 'still stale'], sid('a0000002'))
+        .status,
+    ).toBe(0);
+
+    expect(run(['FIX-1', '--findings']).stdout).toContain(
+      'FIX-1 · 1 record: 1 side issue (1 unanswered)',
+    );
+  });
+
+  it('refuses same to a fixed or confirmed record', () => {
+    fixInCheckOne();
+    record('FIX-1', sideIssue('y is stale', 'y.ts:1'), OWNER);
+
+    const fixed = answer('FIX-1', ['S2', 'same', 'S1']);
+    confirm('FIX-1', 'S1');
+    const confirmed = answer('FIX-1', ['S2', 'same', 'S1']);
+
+    expect(fixed.stdout).toContain(
+      "FIX-1 · S2: S1 is answered fixed: a problem fixed in this run isn't a side issue to record; nothing recorded",
+    );
+    expect(confirmed.stdout).toContain('FIX-1 · S2: S1 is answered confirmed:');
+  });
+
+  it('needs no confirming for your fixed', () => {
+    toCheck();
+    record('FIX-1', sideIssue());
+    expect(answer('FIX-1', ['S1', 'fixed', 'I fixed it']).status).toBe(0);
+    expect(run(['FIX-1', '--unchanged']).status).toBe(0);
+    report('FIX-1', 'check-1.md', `clean\n${SECTIONS}RESULT: PASSED\n`);
+
+    expect(done('FIX-1', 'check').stdout).toMatch(
+      /check #1 PASSED → look started/,
+    );
+  });
+
+  it('stops Close and refuses --from close while a fix is unconfirmed', () => {
+    toClose();
+    record('FIX-1', sideIssue(), OWNER);
+    writeFileSync(
+      taskFile('FIX-1', 'findings.jsonl'),
+      `${readFileSync(taskFile('FIX-1', 'findings.jsonl'), 'utf8')}${JSON.stringify(
+        {
+          type: 'answer',
+          id: 'S1',
+          value: 'fixed',
+          fix: null,
+          note: 'x',
+          phase: 'check',
+          attempt: 1,
+          by: 'session',
+          at: new Date().toISOString(),
+        },
+      )}\n`,
+    );
+    report('FIX-1', 'close.md', closeReport());
+
+    const stopped = done('FIX-1', 'close');
+    const from = run(['FIX-1', '--from', 'close']);
+
+    expect(stopped.stdout).toContain(
+      'S1 is fixed but not confirmed. Continue: node scripts/task-next.mjs FIX-1 --from check, so a Check confirms it',
+    );
+    expect(from.stdout).toContain(
+      'FIX-1 · S1 is fixed but not confirmed; run node scripts/task-next.mjs FIX-1 --from check',
+    );
+  });
+});
+
+describe("task-next filed and the run's own entry", () => {
+  it('refuses filed for an entry that was in the backlog at the start, and accepts one added during the run', () => {
+    begin();
+    record('FIX-1', sideIssue());
+
+    const old = answer('FIX-1', ['S1', 'filed', 'FIX-2']);
+    writeFileSync(
+      join(repo, 'doc-temp', 'pet-task-backlog.md'),
+      '### FIX-1 — one\n\n### FIX-2 — two\n\n### FIX-3 — x is stale\n',
+    );
+    const added = answer('FIX-1', ['S1', 'filed', 'FIX-3']);
+
+    expect(old.stdout).toContain(
+      'FIX-1 · S1: FIX-2 was in the backlog when the run began (backlog-at-start.md): answer covered FIX-2 if it covers S1, or file a new entry; nothing recorded',
+    );
+    expect(added.status).toBe(0);
+  });
+
+  it("refuses covered, closed and cites for the run's own entry", () => {
+    begin();
+    record('FIX-1', sideIssue());
+
+    for (const value of ['covered', 'cites']) {
+      expect(answer('FIX-1', ['S1', value, 'FIX-1']).stdout).toContain(
+        "FIX-1 · S1: FIX-1 is this run's own entry: a Check fixes a side issue inside its Deliverable (answer fixed); otherwise it isn't covered; nothing recorded",
+      );
+    }
+    expect(answer('FIX-1', ['S1', 'closed', 'FIX-1']).status).toBe(1);
+    expect(findings().filter(line => line.type === 'answer')).toEqual([]);
+  });
+});
+
+describe('task-next who is calling', () => {
+  it("exits 2 when claude agents fails and it can't tell the caller", () => {
+    toCheck();
+    patchState('FIX-1', {
+      sessions: state('FIX-1').sessions.map(s =>
+        s.id === 'a0000001' ? { ...s, sessionId: null } : s,
+      ),
+    });
+
+    const result = run(['FIX-1', '--record', ...sideIssue()], {
+      ...asSession('a0000001'),
+      STUB_AGENTS_FAIL: '1',
+    });
+
+    expect(result.status).toBe(2);
+    expect(result.stderr.trim()).toBe(
+      "FIX-1 · couldn't tell which session runs this: claude agents failed (the background service is restarting); run the same command again, or from a terminal outside Claude Code",
+    );
+    expect(findings()).toEqual([]);
+  });
+
+  it("refuses a background session that isn't one of the run's", () => {
+    toCheck();
+    record('FIX-1', sideIssue());
+    setAgents([
+      ...agents(),
+      { ...leftover('FIX-9 · check #1'), sessionId: 'other-session' },
+    ]);
+
+    const result = answer('FIX-1', ['S1', 'noted'], 'other-session');
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain(
+      "FIX-1 · this is a background session (FIX-9 · check #1) that isn't one of this run's; nothing recorded",
+    );
+    expect(findings().filter(line => line.type === 'answer')).toEqual([]);
+  });
+
+  it("counts an interactive session that isn't the run's as you", () => {
+    expect(run(['FIX-1', '--start']).status).toBe(0);
+
+    expect(record('FIX-1', sideIssue(), 'typed-session').stdout).toMatch(
+      /recorded S1 \(side issue, owner\)/,
+    );
+  });
+
+  it('refuses --done from a launched session of another phase, and still takes it from the typed Build', () => {
+    toLook();
+    report('FIX-1', 'look.md', `looked\n${LOOK_SECTIONS}RESULT: OK\n`);
+
+    const check = run(['FIX-1', '--done', 'look'], asSession('a0000001'));
+    const typed = run(['FIX-1', '--done', 'look']);
+
+    expect(check.status).toBe(2);
+    expect(check.stderr.trim()).toBe(
+      'FIX-1 · this session is check #1, but the run is at look; nothing done',
+    );
+    expect(typed.stdout).toMatch(/look OK → close started/);
+  });
+
+  it("counts your records for a stopped phase's Recorded", () => {
+    toLook();
+    report(
+      'FIX-1',
+      'look.md',
+      `## In-task defects\n\n| defect | evidence |\n| --- | --- |\n| off by one | a.txt:1 |\n\n${SECTIONS}the look cannot finish\nRESULT: BLOCKED\n`,
+    );
+    expect(run(['FIX-1', '--done', 'look']).status).toBe(1);
+
+    const recorded = record(
+      'FIX-1',
+      ['defect', 'off by one', '--evidence', 'a.txt:1'],
+      OWNER,
+    );
+    report(
+      'FIX-1',
+      'look.md',
+      `## In-task defects\n\nRecorded\n\n${SECTIONS}the look cannot finish\nRESULT: BLOCKED\n`,
+    );
+    const from = run(['FIX-1', '--from', 'check']);
+
+    expect(recorded.stdout).toMatch(/recorded D1 \(in-task defect, owner\)/);
+    expect(findings().find(line => line.type === 'record')).toMatchObject({
+      id: 'D1',
+      phase: 'look',
+      attempt: 1,
+      by: 'owner',
+    });
+    expect(from.stdout).toMatch(/check #2 started/);
+  });
+});
+
+describe('task-next the start commit', () => {
+  it('records HEAD at --begin, names commits made before --lock, and --discard compares with it', () => {
+    begin();
+    writeFileSync(join(repo, 'a.txt'), 'v2\n');
+    git('commit', '-q', '-am', 'made while planning');
+
+    const locked = run(['FIX-1', '--lock']);
+    const discard = run(['FIX-1', '--discard']);
+
+    expect(locked.stdout).toMatch(
+      /FIX-1 · commits since --begin: [0-9a-f]+ made while planning; --discard compares with the commit at --begin/,
+    );
+    expect(discard.status).toBe(1);
+    expect(discard.stdout).toMatch(/changed since the start:/);
+    expect(discard.stdout).toContain(
+      "Revert them, then run --discard again. If a commit isn't this run's, end the run with node scripts/task-next.mjs FIX-1 --clean instead.",
+    );
+  });
+
+  it('--start records the starting point before it launches', () => {
+    expect(run(['FIX-1', '--start']).status).toBe(0);
+
+    expect(baseline()).toMatchObject({
+      beginHead: git('rev-parse', 'HEAD').trim(),
+      backlogHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
+  });
+});
+
+describe('task-next records file', () => {
+  it('opens with the run line, and exits 2 when the file is missing or belongs to another run', () => {
+    begin();
+    const runId = (state('FIX-1') as TaskState & { run: string }).run;
+    expect(findingLines()[0]).toMatchObject({
+      type: 'run',
+      run: runId,
+      task: 'FIX-1',
+    });
+    const text = readFileSync(taskFile('FIX-1', 'findings.jsonl'), 'utf8');
+
+    writeFileSync(
+      taskFile('FIX-1', 'findings.jsonl'),
+      text.replace(runId, 'another'),
+    );
+    const foreign = run(['FIX-1', '--findings']);
+    rmSync(taskFile('FIX-1', 'findings.jsonl'));
+    const missing = run(['FIX-1', '--findings']);
+
+    expect(foreign.status).toBe(2);
+    expect(foreign.stderr.trim()).toBe(
+      "doc-temp/tasks/FIX-1/findings.jsonl belongs to another run (another); restore this run's file",
+    );
+    expect(missing.status).toBe(2);
+    expect(missing.stderr.trim()).toBe(
+      "doc-temp/tasks/FIX-1/findings.jsonl is missing; this run's records are lost. Restore it, or end the run with node scripts/task-next.mjs FIX-1 --discard (or --clean once committed), which logs its reports as unreviewed",
+    );
+  });
+
+  it('names the repair for a cut-off last line', () => {
+    begin();
+    record('FIX-1', sideIssue());
+    writeFileSync(
+      taskFile('FIX-1', 'findings.jsonl'),
+      `${readFileSync(taskFile('FIX-1', 'findings.jsonl'), 'utf8')}{"type":"record","id":"S2","te`,
+    );
+
+    expect(run(['FIX-1', '--findings']).stderr.trim()).toBe(
+      'doc-temp/tasks/FIX-1/findings.jsonl line 3 is cut off, a write that was interrupted: delete that line and run the same command again (it held: {"type":"record","id":"S2","te)',
+    );
+  });
+
+  it.each(['42', '[]'])(
+    'exits 2 on a findings line that is %s, not an object',
+    line => {
+      begin();
+      writeFileSync(
+        taskFile('FIX-1', 'findings.jsonl'),
+        `${readFileSync(taskFile('FIX-1', 'findings.jsonl'), 'utf8')}${line}\n`,
+      );
+
+      const result = run(['FIX-1', '--findings']);
+
+      expect(result.status).toBe(2);
+      expect(result.stderr.trim()).toBe(
+        'doc-temp/tasks/FIX-1/findings.jsonl line 2 is unreadable: not a JSON object',
+      );
+    },
+  );
+
+  it('reads a state without a run id as before', () => {
+    begin();
+    const older = state('FIX-1') as TaskState & { run?: string };
+    delete older.run;
+    writeFileSync(taskFile('FIX-1', 'state.json'), JSON.stringify(older));
+    rmSync(taskFile('FIX-1', 'findings.jsonl'));
+
+    expect(run(['FIX-1', '--findings']).stdout).toBe('FIX-1 · no records\n');
+  });
+});
+
+describe('task-next failed launches', () => {
+  it('leaves nothing behind when --start gets no session id', () => {
+    const result = run(['FIX-1', '--start'], { STUB_BG_NO_ID: '1' });
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain(
+      'FIX-1 · no session id from claude --bg: something else; nothing started; run node scripts/task-next.mjs FIX-1 --start again',
+    );
+    expect(existsSync(join(repo, 'doc-temp', 'tasks', 'FIX-1'))).toBe(false);
+  });
+
+  it('names the phase it was starting when a later launch gets no session id', () => {
+    toCheck();
+    expect(run(['FIX-1', '--unchanged']).status).toBe(0);
+    report('FIX-1', 'check-1.md', `clean\n${SECTIONS}RESULT: PASSED\n`);
+    auditAll();
+
+    const result = run(['FIX-1', '--done', 'check'], { STUB_BG_NO_ID: '1' });
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain(
+      'stopped: no session id from claude --bg: something else. Continue: node scripts/task-next.mjs FIX-1 --from look',
+    );
+  });
+});
+
+describe('task-next more drift', () => {
+  it('--clean prints doc-temp, global git config, ~/.claude, refs/notes, worktree and memory-subfolder changes', () => {
+    const home = join(stubDir, 'claude-home');
+    mkdirSync(home);
+    writeFileSync(join(home, 'settings.json'), '{}\n');
+    mkdirSync(join(stubDir, 'memory', 'sub'), { recursive: true });
+    toCheck();
+    writeFileSync(join(repo, 'doc-temp', 'decisions.md'), 'decided\n');
+    execFileSync('git', ['config', '--global', 'pet.drift', 'yes'], {
+      cwd: repo,
+      env: { ...ENV, GIT_CONFIG_GLOBAL: join(stubDir, 'gitconfig') },
+    });
+    writeFileSync(join(home, 'settings.json'), '{"x":1}\n');
+    git('notes', 'add', '-m', 'a note', 'HEAD');
+    git('worktree', 'add', '-q', join(stubDir, 'wt'));
+    writeFileSync(join(stubDir, 'memory', 'sub', 'deep.md'), 'new\n');
+
+    const result = run(['FIX-1', '--clean']);
+
+    expect(result.status).toBe(0);
+    for (const line of [
+      /doc-temp changed since the start: added decisions\.md/,
+      /global git config: pet\.drift was added; undo: git config --global --unset-all pet\.drift/,
+      /~\/\.claude\/settings\.json changed since the start/,
+      /new refs since the start: .*refs\/notes\/commits/,
+      /new worktrees since the start: .+wt/,
+      /Claude Code memory changed since the start: added sub\/deep\.md/,
+    ]) {
+      expect(result.stdout).toMatch(line);
+    }
+  });
+
+  it('--clean names a tag the run added', () => {
+    toCheck();
+    git('tag', 'v1');
+
+    expect(run(['FIX-1', '--clean']).stdout).toMatch(
+      /new refs since the start: refs\/tags\/v1/,
+    );
+  });
+
+  it('--discard passes a file flagged before the run began', () => {
+    git('update-index', '--assume-unchanged', 'a.txt');
+    toCheck();
+
+    const result = run(['FIX-1', '--discard']);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).not.toContain('hidden from git status');
+  });
+
+  it.each([
+    [
+      'doc-temp',
+      () => writeFileSync(join(repo, 'doc-temp', 'decisions.md'), 'x\n'),
+      'wrote under doc-temp (added decisions.md)',
+    ],
+    [
+      'an ignored path',
+      () => {
+        writeFileSync(join(repo, '.git', 'info', 'exclude'), '/scratch/\n');
+        mkdirSync(join(repo, 'scratch'));
+        writeFileSync(join(repo, 'scratch', 'out.txt'), 'x');
+      },
+      'added ignored paths (scratch/)',
+    ],
+    [
+      'memory',
+      () => {
+        mkdirSync(join(stubDir, 'memory'), { recursive: true });
+        writeFileSync(join(stubDir, 'memory', 'm.md'), 'x\n');
+      },
+      'changed Claude Code memory (added m.md)',
+    ],
+  ])('stops a look that changed %s', (_name, change, text) => {
+    toLook();
+    change();
+    report('FIX-1', 'look.md', `looked\n${LOOK_SECTIONS}RESULT: OK\n`);
+
+    const result = run(['FIX-1', '--done', 'look']);
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain(`the look ${text}; it must only report`);
+  });
+});
+
+describe('task-next messages that name the way on', () => {
+  it('points a record after the run ended at its archive', () => {
+    expect(run(['FIX-1', '--start']).status).toBe(0);
+    expect(run(['FIX-1', '--clean']).status).toBe(0);
+
+    const result = record('FIX-1', sideIssue());
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toMatch(
+      /FIX-1 · the run ended \(cleaned, archived to doc-temp\/tasks\/_archive\/FIX-1-[\d-]+\/\): file a later side issue in the backlog, or add it to doc-temp\/tasks\/side-issues-noted\.md/,
+    );
+  });
+
+  it('--status exits 2 naming a failed listing, after what it can show', () => {
+    toCheck();
+
+    const result = run(['--status'], { STUB_AGENTS_FAIL: '1' });
+
+    expect(result.status).toBe(2);
+    expect(result.stdout).toMatch(/FIX-1 {2}check #1 {2}running/);
+    expect(result.stderr.trim()).toBe(
+      "couldn't list sessions (claude agents failed: the background service is restarting); sessions waiting on you aren't shown",
+    );
+  });
+
+  it('names the missing state when freeing the lock of a folder without one', () => {
+    report('FIX-1', 'build.md', 'built\n');
+    writeFileSync(
+      join(repo, 'doc-temp', 'tasks', '.editing'),
+      JSON.stringify({ task: 'FIX-1', startedAt: new Date().toISOString() }),
+    );
+
+    expect(run(['--status']).stdout).toMatch(
+      /FIX-1 · edit lock freed \(FIX-1 has no state\.json\)/,
+    );
+  });
+
+  it('names the Node when the hook fails', () => {
+    writeFileSync(join(repo, 'a.txt'), 'v2\n');
+
+    expect(
+      run(['FIX-1', '--commit-check'], { STUB_HOOK: 'fail' }).stdout,
+    ).toMatch(
+      /commit check: the hook failed \(exit 1\) under .+ v\d+\.\d+\.\d+/,
+    );
+  });
+
+  it('--clean with no folder exits 2 when the listing fails, never "nothing to clean"', () => {
+    const result = run(['FIX-2', '--clean'], { STUB_AGENTS_FAIL: '1' });
+
+    expect(result.status).toBe(2);
+    expect(result.stderr).toMatch(
+      /claude agents failed: the background service is restarting/,
+    );
+    expect(result.stderr).not.toMatch(/nothing to clean/);
+  });
+
+  it('--from exits 2 when the listing fails', () => {
+    toCheck();
+
+    const result = run(['FIX-1', '--from', 'check'], {
+      STUB_AGENTS_FAIL: '1',
+    });
+
+    expect(result.status).toBe(2);
+    expect(launches()).toHaveLength(1);
+  });
+});
+
+describe('task-next behaviours each pinned by a test', () => {
+  it('stops None followed by an H3 side issue', () => {
+    lock();
+    report(
+      'FIX-1',
+      'build.md',
+      'built\n## Side issues\n\nNone\n\n### README names the old flag\n\nSee README.md:12.\n\n## Outside git\n\nNone\n\nRESULT: OK\n',
+    );
+
+    expect(run(['FIX-1', '--done', 'build']).stdout).toContain(
+      `build.md's "## Side issues" must hold one line, Recorded or None`,
+    );
+  });
+
+  it('stops a lower-case repeat of a gated heading', () => {
+    lock();
+    report(
+      'FIX-1',
+      'build.md',
+      'built\n## Side issues\n\nNone\n\n## side issues\n\n- x is stale\n\n## Outside git\n\nNone\n\nRESULT: OK\n',
+    );
+
+    expect(run(['FIX-1', '--done', 'build']).stdout).toContain(
+      '"## Side issues" appears 2 times in build.md',
+    );
+  });
+
+  it('logs the side issues of a run stopped while Close was still working, instead of refusing', () => {
+    toClose();
+    record('FIX-1', sideIssue());
+
+    const result = run(['FIX-1', '--discard']);
+
+    expect(result.status).toBe(0);
+    expect(noted()).toContain(
+      '| FIX-1 | build | unreviewed | x is stale (S1) | x.ts:1 |',
+    );
+  });
+
+  it('escapes a pipe in noted-log cells', () => {
+    begin();
+    record('FIX-1', sideIssue('grep x | wc -l prints 0', 'a.mjs:3'));
+
+    answer('FIX-1', ['S1', 'noted']);
+
+    expect(noted()).toContain('| grep x \\| wc -l prints 0 (S1) | a.mjs:3 |');
+  });
+
+  it("stamps a re-run look's look.md with its own attempt at the end of a run", () => {
+    toLook();
+    report(
+      'FIX-1',
+      'look.md',
+      `looked\n${LOOK_SECTIONS}the emulator did not boot\nRESULT: BLOCKED\n`,
+    );
+    expect(run(['FIX-1', '--done', 'look']).status).toBe(1);
+    expect(run(['FIX-1', '--from', 'look']).status).toBe(0);
+    record('FIX-1', sideIssue(), sid('a0000003'));
+    report(
+      'FIX-1',
+      'look.md',
+      '## In-task defects\n\nNone\n\n## Side issues\n\nRecorded\n\n## Outside git\n\nNone\n\nRESULT: OK\n',
+    );
+
+    expect(run(['FIX-1', '--discard']).status).toBe(0);
+
+    expect(noted()).not.toContain('look.md "## Side issues" held');
   });
 });

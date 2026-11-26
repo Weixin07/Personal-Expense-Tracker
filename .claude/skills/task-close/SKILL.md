@@ -17,13 +17,13 @@ If an edit is refused, tell the owner what was refused and why, and stop. Never 
 
 Run `node scripts/task-next.mjs $ARGUMENTS --findings`. It lists every side issue, in-task defect and change outside git recorded in this run, with its id and any answer.
 
-Read the prose of `look.md`, of each `look-<k>.md` and of the highest-numbered `check-<n>.md`, the reports no later phase reads, for any problem outside the task it noticed and then dismissed ("not a gap", "recorded here only", "left alone", "out of scope"). Record each one the list doesn't hold as a side issue, citing where it was dismissed as its evidence.
+Read all of `look.md`, of each `look-<k>.md` and of the highest-numbered `check-<n>.md`, the reports no later phase reads, for any problem outside the task it mentions, whether it dismissed it ("not a gap", "recorded here only", "left alone", "out of scope") or only noted it. Record each one the list doesn't hold as a side issue, citing the file and line as its evidence, then run `node scripts/task-next.mjs $ARGUMENTS --audited <file>` for each. If `--done close` names another report as unread, read and audit it the same way.
 
 For each unanswered side issue, search the `### ` entries of `doc-temp/pet-task-backlog.md` and the rows of `doc-temp/tasks/side-issues-noted.md`. An entry covers a side issue when its Deliverable, once done, would remove it. Answer `node scripts/task-next.mjs $ARGUMENTS --answer <id> covered FIX-<n>` when an open or `⏸ HELD` entry covers it, `closed FIX-<n>` when a `✅ CLOSED` entry covers it, and `same <id>` when another record is the same problem (the same defect at the same site, or the same risk from the same cause). Leave it unanswered when nothing covers it, including when a `✅ DONE` entry covers it (the problem is back: title the draft "… again after FIX-<n>"). `task-next.mjs` refuses an answer whose entry doesn't match it, and says why.
 
-For each side issue still unanswered, draft an entry under `## Drafted backlog entries`, after a line `Draft for <id>:`, in the form of its neighbours: `### FIX-? — <title>`, then one paragraph starting `Found by <phase> running $ARGUMENTS (<date>).` with the evidence, then **Deliverable:**, **Docs:** and **Done when:** as far as they are known, and **Open:** for the rest. When the noted log has the same problem, end the paragraph with `Noted <k>× before: <task> <date>, ….` Name any related entry that doesn't cover it. Use no fenced code blocks in the drafts.
+For each side issue still unanswered, draft one entry under `## Drafted backlog entries`, and none for anything else, after a line `Draft for <id>:`, in the form of its neighbours: `### FIX-? — <title>`, then one paragraph starting `Found by <phase> running $ARGUMENTS (<date>).` with the evidence, then **Deliverable:**, **Docs:** and **Done when:** as far as they are known, and **Open:** for the rest. When the noted log has the same problem, end the paragraph with `Noted <k>× before: <task> <date>, ….` Name any related entry that doesn't cover it. Use no fenced code blocks in the drafts.
 
-Then run `--findings` again and paste its whole output under `## Side issues found` in `close.md`. Write `Recorded` under `## Outside git` in `close.md` when you recorded a change outside git in this session, and `None` otherwise.
+Then run `--findings` again and paste its whole output under `## Side issues found` in `close.md`. Paste it after your last record or answer in this step: `--done close` refuses a `## Side issues found` that differs from what `--findings` prints then. Write `Recorded` under `## Outside git` in `close.md` when you recorded a change outside git in this session, and `None` otherwise.
 
 ## 2. Decisions taken for you
 
@@ -39,7 +39,7 @@ If the sweep shows a problem that is not a comment fix (a deviation from the pla
 
 ## 4. Commit check
 
-Run `node scripts/task-next.mjs $ARGUMENTS --commit-check`. It runs the pre-commit hook over the whole change the way the owner's commit will. On exit 1 or 2, don't draft a message: put its output in `doc-temp/tasks/$ARGUMENTS/close.md`, end the file with its first line and `RESULT: BLOCKED` on the next, run `node scripts/task-next.mjs $ARGUMENTS --done close`, and wait for the owner in this session.
+Run `node scripts/task-next.mjs $ARGUMENTS --commit-check`. It runs the pre-commit hook over the whole change the way the owner's commit will. On exit 1 or 2, don't draft a message: put its output under `## Commit check` in `doc-temp/tasks/$ARGUMENTS/close.md`, end the file with its first line and `RESULT: BLOCKED` on the next, run `node scripts/task-next.mjs $ARGUMENTS --done close`, and wait for the owner in this session.
 
 ## 5. Commit message
 
@@ -49,7 +49,7 @@ The message is a subject line, a blank line, then the body. Put it under `## Com
 
 ## 6. Finish
 
-Write `doc-temp/tasks/$ARGUMENTS/close.md` with these sections in this order: `## Side issues found`, `## Drafted backlog entries`, `## Outside git`, `## Decisions taken for you`, `## Sweep`, `## Commit check` (the commit check's line) and `## Commit message` (one fenced block), ending with the line `RESULT: OK`, or `RESULT: BLOCKED` with the reason on the line above it. Run `node scripts/task-next.mjs $ARGUMENTS --done close`, and end your reply with its last line. If it stops the task naming a section of `close.md`, fix that section and run `--done close` again.
+Write `doc-temp/tasks/$ARGUMENTS/close.md` with these sections in this order: `## Side issues found`, `## Drafted backlog entries`, `## Outside git`, `## Decisions taken for you`, `## Sweep`, `## Commit check` (the commit check's line) and `## Commit message` (one fenced block), and no other headings, ending with the line `RESULT: OK`, or `RESULT: BLOCKED` with the reason on the line above it. Run `node scripts/task-next.mjs $ARGUMENTS --done close`, and end your reply with its last line. If it stops the task naming `close.md`, fix what it names (paste `--findings` again when it names `## Side issues found`, and audit any report it names as unread) and run `--done close` again.
 
 ## 7. Where to record
 
